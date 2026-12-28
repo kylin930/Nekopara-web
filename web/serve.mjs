@@ -32,7 +32,7 @@ http.createServer((req, res) => {
     res.writeHead(400).end('bad request');
     return;
   }
-  if (requestPath.includes('\0')) {
+  if (requestPath.includes('\0') || requestPath.includes('\\')) {
     res.writeHead(400).end('bad request');
     return;
   }
@@ -100,7 +100,8 @@ http.createServer((req, res) => {
         'Content-Length': end - start + 1,
         'Cache-Control': 'no-cache',
       });
-      fs.createReadStream(realFile, { start, end }).pipe(res);
+      if (req.method === 'HEAD') res.end();
+      else fs.createReadStream(realFile, { start, end }).pipe(res);
     } else {
       res.writeHead(200, {
         'Content-Type': type,
@@ -108,7 +109,8 @@ http.createServer((req, res) => {
         'Accept-Ranges': 'bytes',
         'Cache-Control': 'no-cache',
       });
-      fs.createReadStream(realFile).pipe(res);
+      if (req.method === 'HEAD') res.end();
+      else fs.createReadStream(realFile).pipe(res);
     }
   });
 }).listen(port, '127.0.0.1', () => {

@@ -2,9 +2,12 @@
 // 用法: node browser-test.mjs [url] [outPrefix] [waitMs]
 import { chromium } from 'playwright';
 import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
+const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const url = process.argv[2] || 'http://127.0.0.1:8790/index.html';
-const outPrefix = process.argv[3] || 'E:/nekoparavol1-web/engine/shot';
+const outPrefix = process.argv[3] || path.join(scriptDir, 'shot');
 const waitMs = Number(process.argv[4]) || 25000;
 
 const browser = await chromium.launch({
@@ -46,6 +49,10 @@ while (Date.now() - t0 < waitMs) {
       errLog: (()=>{ try { const b = window.Module.FS.readFile('/libsdl/krkrsdl2/nekopara-error.log'); return new TextDecoder().decode(b).slice(-800); } catch(e){ return 'noerrlog'; } })(),
       consoleLog: (()=>{ try { const b = window.Module.FS.readFile('/libsdl/krkrsdl2/krkr.console.log'); const t = (b[0]===0xff&&b[1]===0xfe) ? new TextDecoder('utf-16le').decode(b.subarray(2)) : new TextDecoder().decode(b); return t.slice(-900); } catch(e){ return 'nolog ' + e.message; } })(),
       preRunExtra: window.__preRunExtra,
+      assets: window.__nekoparaAssets ? { ...window.__nekoparaAssets } : null,
+      bootHidden: window.__nekoparaBoot?.hidden ?? null,
+      bootFailed: window.__nekoparaBoot?.failed ?? null,
+      frames: window.__nekoparaFrames?.frameCount ?? 0,
     }));
     console.log(`t=${Math.round(elapsed / 1000)}s`, JSON.stringify(st, null, 1));
   }
