@@ -3,7 +3,9 @@
 // 用法: node prepare-gamedata.mjs <extractDir> <outDir>
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
+const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const extractDir = process.argv[2] || 'E:/nekoparavol1-web/extract';
 const outDir = process.argv[3] || 'E:/nekoparavol1-web/engine/gamedata';
 
@@ -42,7 +44,7 @@ walk(path.join(extractDir, 'data'));
 // 因此直接按相对路径 execStorage，不做 isExistentStorage 判断。
 // polyfill 直接内联进 startup.tjs：此时 auto path 尚未注册，
 // 按相对路径 execStorage 找不到文件。
-const polySrcDir = path.join(path.dirname(new URL(import.meta.url).pathname.replace(/^\//, '')), 'polyfill');
+const polySrcDir = path.join(scriptDir, 'polyfill');
 const polyFiles = ['win32-constants.tjs', 'win32dialog.tjs', 'kagparser.tjs', 'menuitem.tjs', 'system-addfont.tjs'];
 const polyText = polyFiles.map(f => {
   const t = fs.readFileSync(path.join(polySrcDir, f), 'utf8').replace(/^\uFEFF/, '');
@@ -77,7 +79,7 @@ fs.writeFileSync(path.join(outDir, 'startup.tjs'),
 
 // 复制 polyfill 目录。
 // TJS2 脚本必须是 UTF-16LE + BOM，否则解析器报 "Syntax error"。
-const polySrc = path.join(path.dirname(new URL(import.meta.url).pathname.replace(/^\//, '')), 'polyfill');
+const polySrc = path.join(scriptDir, 'polyfill');
 const polyDir = path.join(outDir, 'polyfill');
 fs.mkdirSync(polyDir, { recursive: true });
 for (const f of fs.readdirSync(polySrc)) {
