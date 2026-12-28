@@ -82,7 +82,9 @@
 </div>
 
 <script src="./engine/krkrsdl2.js"></script>
-<script>
+<script type="module">
+import { createAssetLoader, mountLazyAssets, installFirstFrameDetector } from './assets-runtime.mjs';
+
 (() => {
   const el = id => document.getElementById(id);
   const canvas = el('canvas'), boot = el('boot'), bootMsg = el('bootMsg');
@@ -99,7 +101,18 @@
   window.addEventListener('error', e => log('JS ERROR ' + (e.message || e)));
   window.addEventListener('unhandledrejection', e => log('PROMISE ' + (e.reason?.message || e.reason)));
 
+  let bootHidden = false;
+  let bootFailed = false;
+  const hideBoot = () => {
+    if (bootFailed || bootHidden) return;
+    bootHidden = true;
+    bootMsg.textContent = '就绪';
+    boot.classList.add('done');
+    canvas.focus();
+  };
   const showError = msg => {
+    bootFailed = true;
+    bootHidden = false;
     boot.classList.remove('done');
     bootMsg.textContent = '启动失败';
     errBox.style.display = 'block';
@@ -107,150 +120,42 @@
     bar.classList.add('indet');
   };
 
-  // ---- 资源层：按需从 .pack 分片读取 ----
+  // ---- 资源层：只预取启动脚本，其余按文件惰性 Range 读取 ----
   const ASSETS = new URL('./assets/', location.href).href;
-  let index = null;
-  const fileMap = new Map();
-  const fileCache = new Map();
-  const pending = new Map();
-
-  async function loadIndex() {
-    const r = await fetch(ASSETS + 'index.json', { cache: 'no-cache' });
-    if (!r.ok) throw new Error('无法载入资源索引 HTTP ' + r.status);
-    index = await r.json();
-    for (const f of index.files) fileMap.set(f.path.toLowerCase(), f);
-    return index;
-  }
-
-  function fetchRange(pack, offset, size) {
-    const url = ASSETS + pack;
-    const r = fetch(url, { headers: { Range: `bytes=${offset}-${offset + size - 1}` } });
-    return r.then(async res => {
-      // 服务器不支持 Range 时退化为整包下载
-      if (res.status === 200) {
-        const buf = await res.arrayBuffer();
-        return new Uint8Array(buf, offset, size);
-      }
-      if (!res.ok) throw new Error(`读取 ${pack} HTTP ${res.status}`);
-      const buf = await res.arrayBuffer();
-      return new Uint8Array(buf);
-    });
-  }
-
-  function readFile(path) {
-    const key = path.toLowerCase();
-    if (fileCache.has(key)) return Promise.resolve(fileCache.get(key));
-    if (pending.has(key)) return pending.get(key);
-    const meta = fileMap.get(key);
-    if (!meta) {
-      // 不存在的文件返回 null，交由引擎按"不存在"处理
-      const p = Promise.resolve(null);
-      pending.set(key, p);
-      return p;
-    }
-    const p = fetchRange(meta.pack, meta.offset, meta.size)
-      .then(data => { fileCache.set(key, data); pending.delete(key); return data; })
-      .catch(err => { pending.delete(key); throw err; });
-    pending.set(key, p);
-    return p;
-  }
-
-  // ---- 虚拟文件系统：把 /libsdl/krkrsdl2 挂成惰性资源目录 ----
-  // Emscripten 的 FS API 是同步的（FS.open/open 必须立刻返回数据），
-  // 因此资源必须在引擎启动前载入 MEMFS。
-  // 目录结构用惰性节点表示缺失文件（抛 ErrnoError 44 = ENOENT）。
-  async function mountResources(FS, bootFiles) {
-    // 目录必须带上 S_IFDIR 类型位，否则 FS.isDir() 会返回 false，
-    // 引擎的 POSIX opendir() 也无法列出内容。
-    for (const d of ['/libsdl', '/libsdl/krkrsdl2']) {
-      try { FS.mkdir(d, 0o40777); } catch (e) {}
-    }
-
-    // 目录树
-    const dirChildren = new Map();
-    const ensureDir = (dirPath) => {
-      if (!dirChildren.has(dirPath)) dirChildren.set(dirPath, new Map());
-      return dirChildren.get(dirPath);
-    };
-    ensureDir('/libsdl/krkrsdl2');
-    for (const f of index.files) {
-      const parts = f.path.split('/');
-      const fileName = parts.pop();
-      let cur = '/libsdl/krkrsdl2';
-      for (const p of parts) { cur += '/' + p; ensureDir(cur); }
-      dirChildren.get(cur).set(fileName, f.path);
-    }
-
-    // 分片缓存：同一分片只取一次
-    const packCache = new Map();
-    async function packBuffer(name) {
-      if (packCache.has(name)) return packCache.get(name);
-      const p = fetch(ASSETS + name).then(r => {
-        if (!r.ok) throw new Error('读取分片 ' + name + ' HTTP ' + r.status);
-        return r.arrayBuffer();
-      });
-      packCache.set(name, p);
-      return p;
-    }
-
-    // 并发预取所有分片（分片之间互不依赖，可并行下载）
-    const packNames = [...new Set(index.files.map(f => f.pack))];
-    bootMsg.textContent = '正在下载资源分片… 0/' + packNames.length;
-    let packsDone = 0;
-    await Promise.all(packNames.map(async name => {
-      await packBuffer(name);
-      packsDone++;
-      fill.style.width = Math.round(packsDone / packNames.length * 90) + '%';
-      bootMsg.textContent = '正在下载资源分片… ' + packsDone + '/' + packNames.length;
-    }));
-
-    // 写入 MEMFS：createDataFile 直接引用分片缓冲区的视图，不复制数据
-    log('开始写入 MEMFS，共 ' + index.files.length + ' 个文件');
-    const total = index.files.length;
-    let loaded = 0;
-    const BATCH = 256;
-    for (let i = 0; i < index.files.length; i += BATCH) {
-      const slice = index.files.slice(i, i + BATCH);
-      const bufs = await Promise.all(slice.map(async f => {
-        const buf = await packBuffer(f.pack);
-        return new Uint8Array(buf, f.offset, f.size);
-      }));
-      slice.forEach((f, k) => {
-        try {
-          const full = '/libsdl/krkrsdl2/' + f.path;
-          const parent = full.slice(0, full.lastIndexOf('/'));
-          const name = full.slice(full.lastIndexOf('/') + 1);
-          // 确保父目录存在（S_IFDIR 类型位必须带上，否则 stat() 判断不出是目录）
-          let acc = '';
-          for (const seg of parent.split('/').filter(Boolean)) {
-            acc += '/' + seg;
-            try { FS.mkdir(acc, 0o40777); } catch (e) { /* 已存在 */ }
-          }
-          // createDataFile 的签名是 (parent, name, data)，不是 (path, data)
-          FS.createDataFile(parent, name, bufs[k], true, true, true);
-        } catch (e) {
-          log('MOUNT FAIL ' + f.path + ': ' + (e && e.message || e));
-        }
-        loaded++;
-      });
-      fill.style.width = Math.round(90 + loaded / total * 10) + '%';
-      bootMsg.textContent = '正在载入游戏数据… ' + loaded + '/' + total;
-      await new Promise(r => setTimeout(r, 0));
-    }
-    log('MEMFS 写入完成');
-
-    // 惰性目录：登记目录节点，使不存在路径返回 ENOENT
-    for (const [dirPath, kids] of dirChildren) {
-      if (dirPath === '/libsdl/krkrsdl2') continue;
-      try { FS.mkdir(dirPath); } catch (e) {}
-    }
-  }
+  const loader = createAssetLoader({ baseUrl: ASSETS });
+  window.__nekoparaAssets = loader.stats;
+  window.__nekoparaBoot = {
+    get hidden() { return bootHidden; },
+    get failed() { return bootFailed; },
+  };
 
   // ---- 引擎启动 ----
   async function startEngine() {
+    let frameDetector = null;
     try {
       bootMsg.textContent = '正在载入资源索引…';
-      await loadIndex();
+      await loader.loadIndex();
+
+      bootMsg.textContent = '正在载入启动脚本…';
+      await loader.preloadBootFiles(({ done, total }) => {
+        fill.style.width = Math.round(done / total * 85) + '%';
+        bootMsg.textContent = `正在载入启动脚本… ${done}/${total}`;
+      });
+      fill.style.width = '90%';
+      bar.classList.remove('indet');
+
+      // 在创建引擎实例前挂钩绘制调用，避免漏掉早期首帧
+      frameDetector = installFirstFrameDetector(canvas, {
+        onFirstFrame: () => { log('检测到首帧渲染'); hideBoot(); },
+        onTimeout: () => {
+          if (bootFailed || bootHidden) return;
+          bootMsg.textContent = '引擎已启动，等待画面…（可按 ` 查看日志）';
+          bar.classList.add('indet');
+        },
+        timeoutMs: 45000,
+      });
+      window.__nekoparaFrames = frameDetector;
+      log('首帧检测器已安装');
 
       bootMsg.textContent = '正在启动引擎…';
       const mod = {
@@ -267,32 +172,31 @@
         setStatus: (s) => { if (s) log('STATUS ' + s); },
         preRun: [],
         postRun: () => log('postRun 回调执行'),
-        onRuntimeInitialized() {
-          log('引擎已初始化');
-        },
+        onRuntimeInitialized() { log('引擎已初始化'); },
         onAbort: (m) => { log('ABORT: ' + m); showError('引擎中断: ' + m); },
       };
       window.Module = mod;
 
       // Emscripten 7.x 的 run() 顺序为：
       //   preRun() -> await resolveRunDependencies() -> initRuntime() -> callMain()
-      // preRun() 在最开头同步执行并立即调用 onPreRuns 回调，早于
-      // await resolveRunDependencies()。因此在回调里挂上运行依赖，
-      // 即可把引擎的启动推迟到资源挂载完成之后。
-      // 实测：instantiate 之前能否拿到 FS
-      // Emscripten 的 preRun() 在 run() 的最开头同步执行，且早于
-      // await resolveRunDependencies()。在 preRun 回调里挂上运行依赖，
-      // 即可把引擎的启动推迟到资源挂载完成之后。
+      // 在 preRun 回调里挂上运行依赖，即可把引擎的 callMain 推迟到资源节点挂载完成。
+      // 注意：这里只建立 MEMFS 占位节点与预取启动脚本，不下载全部分片。
       mod.preRun.push(() => {
         log('preRun 回调执行');
+        if (!mod.FS) {
+          showError('Emscripten FS 未就绪');
+          return;
+        }
         mod.addRunDependency('assets');
-        mountResources(mod.FS || window.Module.FS).then(() => {
-          log('资源挂载完成');
-          mod.removeRunDependency('assets');
-        }).catch(e => {
-          mod.removeRunDependency('assets');
-          showError('资源挂载失败: ' + (e && e.stack || e));
-        });
+        const { mounted, failures } = mountLazyAssets(mod.FS, loader, { root: '/libsdl/krkrsdl2' });
+        log(`MEMFS 惰性节点已建立: ${mounted} 个文件，${failures.length} 个失败`);
+        for (const f of failures.slice(0, 20)) log('MOUNT FAIL ' + f.path + ': ' + f.error);
+        for (const f of failures.slice(0, 1)) {
+          if (failures.length > 1) showError('资源挂载失败: ' + f.path + ' 等 ' + failures.length + ' 个文件');
+          else showError('资源挂载失败: ' + f.path + ': ' + f.error);
+        }
+        fill.style.width = '100%';
+        mod.removeRunDependency('assets');
       });
 
       const inst = await instantiate_krkrsdl2_module(mod);
@@ -301,34 +205,17 @@
         const f = mod.FS.readFile('/libsdl/krkrsdl2/poly.log', { encoding: 'utf8' });
         log('POLYLOG: ' + f);
       } catch (e) { log('POLYLOG 读取失败: ' + (e && e.message)); }
-      // 验证 MEMFS 的目录结构
+      // 验证 MEMFS 的目录结构与惰性读取
       try {
         const names = mod.FS.readdir('/libsdl/krkrsdl2');
         log('readdir(/libsdl/krkrsdl2) -> ' + names.length + ' 项: ' + names.slice(0,10).join(','));
-        const st = mod.FS.stat('/libsdl/krkrsdl2');
-        log('stat: mode=' + st.mode.toString(8) + ' isDir=' + mod.FS.isDir('/libsdl/krkrsdl2'));
-        log('isDir(mode)=' + (typeof mod.FS.isDir));
-        const node = mod.FS.lookupPath('/libsdl/krkrsdl2').node;
-        log('node.mode=' + node.mode.toString(8));
-        log('S_IFDIR check: (mode & 61440)=' + (node.mode & 61440) + ' == 16384 ? ' + ((node.mode & 61440) === 16384));
-        const st2 = mod.FS.stat('/libsdl/krkrsdl2/startup.tjs');
-        log('startup.tjs: size=' + st2.size + ' mode=' + st2.mode.toString(8) +
-            ' S_IFREG=' + ((st2.mode & 61440) === 32768) +
-            ' isFile=' + mod.FS.isFile('/libsdl/krkrsdl2/startup.tjs'));
-        log('node.mode=' + mod.FS.lookupPath('/libsdl/krkrsdl2/startup.tjs').node.mode.toString(8));
+        const st = mod.FS.stat('/libsdl/krkrsdl2/startup.tjs');
+        log('startup.tjs: size=' + st.size + ' isFile=' + mod.FS.isFile(st.mode));
+        const body = mod.FS.readFile('/libsdl/krkrsdl2/startup.tjs');
+        log('startup.tjs 头部字节: ' + Array.from(body.slice(0, 8)).map(b => b.toString(16).padStart(2, '0')).join(' '));
       } catch (e) { log('FS 检查异常: ' + (e && e.message)); }
-
-      // 引擎启动后隐藏加载条
-      setTimeout(() => { boot.classList.add('done'); canvas.focus(); }, 1500);
-
-      // 检测首帧：引擎输出画面后隐藏加载条
-      const probe = () => {
-        const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
-        boot.classList.add('done');
-        canvas.focus();
-      };
-      setTimeout(probe, 1500);
     } catch (e) {
+      if (frameDetector) frameDetector.dispose();
       showError((e && e.stack) || (e && e.message) || JSON.stringify(e));
       log('BOOT ' + ((e && e.stack) || e));
     }

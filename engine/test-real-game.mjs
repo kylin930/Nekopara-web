@@ -2,10 +2,13 @@
 import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
-const wasmDir = 'E:/nekoparavol1-web/.krkrsdl2-real/build-wasm';
-const gameDir = 'E:/nekoparavol1-web/engine/gamedata';
+const scriptDir = path.dirname(fileURLToPath(import.meta.url));
+const projectRoot = path.resolve(scriptDir, '..');
+const wasmDir = path.resolve(process.argv[2] || path.join(projectRoot, '.krkrsdl2-real', 'build-wasm'));
+const gameDir = path.resolve(process.argv[3] || path.join(projectRoot, 'engine', 'gamedata'));
 
 const glue = fs.readFileSync(path.join(wasmDir, 'krkrsdl2.js'), 'utf8');
 const wasmBinary = fs.readFileSync(path.join(wasmDir, 'krkrsdl2.wasm'));
@@ -18,15 +21,6 @@ const instantiate = mod.exports;
 
 const logs = [];
 const alerts = [];
-
-function collect(dir, rel = '') {
-  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-    const src = path.join(dir, e.name);
-    const r = rel ? rel + '/' + e.name : e.name;
-    if (e.isDirectory()) { collect(src, r); continue; }
-    return null; // placeholder
-  }
-}
 
 const Module = {
   arguments: ['/libsdl/krkrsdl2/'],

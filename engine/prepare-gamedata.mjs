@@ -6,11 +6,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
-const extractDir = process.argv[2] || 'E:/nekoparavol1-web/extract';
-const outDir = process.argv[3] || 'E:/nekoparavol1-web/engine/gamedata';
-
-const SCRIPT_EXT = new Set(['.tjs', '.ks', '.ks.scn', '.func', '.txt', '.ini', '.csv']);
-const BINARY_EXT = new Set(['.png', '.ogg', '.bmp', '.ttf', '.otf', '.cur', '.asd', '.wmv', '.psb', '.mstand', '.sli', '.stage', '.dat']);
+const projectRoot = path.resolve(scriptDir, '..');
+const extractDir = path.resolve(process.argv[2] || path.join(projectRoot, 'extract'));
+const outDir = path.resolve(process.argv[3] || path.join(projectRoot, 'engine', 'gamedata'));
 
 let copied = 0, bytes = 0;
 const byExt = new Map();
@@ -56,6 +54,9 @@ const polyText = polyFiles.map(f => {
 // 而 Initialize.tjs 一定会被执行（startup.tjs 显式调用它），
 // 因此把 polyfill 放在这里可以确保它在任何游戏脚本之前生效。
 const initPath = path.join(outDir, 'system', 'Initialize.tjs');
+if (!fs.existsSync(initPath)) {
+  throw new Error(`找不到 ${initPath}，请确认 extractDir 指向已解包的 data 目录`);
+}
 const initRaw = fs.readFileSync(initPath);
 const initText = (initRaw[0] === 0xFF && initRaw[1] === 0xFE)
   ? new TextDecoder('utf-16le').decode(initRaw.subarray(2))

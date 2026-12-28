@@ -208,24 +208,25 @@ emotewin/アズキ/dx_e-mote3.0アズキ私服a.psb     22.27 MB
 emotewin_low/アズキ/dxlow_...私服a_test.psb    5.76 MB   ← 推荐
 ```
 
-### 3.3 挂载机制：Emscripten FS 虚拟层
+### 3.3 挂载机制：Emscripten FS 虚拟层（已实现的按需方案）
 
-参考项目 `resource-runtime.mjs` 的做法是**重写 `FS.createNode` / `node_ops`**，让引擎的每次 `open()` 都变成一次按需资源拉取，而非预先全量载入内存。
+参考项目 `resource-runtime.mjs` 通过重写 `FS.createNode` / `node_ops` 实现惰性资源解析。本项目的实际实现见 `web/assets-runtime.mjs`，采用**最小侵入的 MEMFS 惰性节点**方案：
 
-```javascript
-// 伪代码：拦截 FS 创建节点，改为惰性资源解析
-FS.createNode = (parent, name, mode) => {
-    const node = createNode(parent, name, mode);
-    node.resourcePath = path;
-    node.node_ops = { read, llseek, getattr, ... };
-    return node;
-};
-FS.mount({ mount: () => root }, {}, "/game");
-```
+1. `build-web-assets.mjs` 将 `engine/gamedata` 打包为 `index.json` + 若干 `.bin` 分片（默认 16MiB），索引记录每个文件的 `pack` / `offset` / `size`。
+2. 启动阶段 `createAssetLoader.preloadBootFiles()` **只异步预取脚本与配置类文件**（`.tjs` / `.ks` / `.csv` / `.ini` / `.txt` 等，约 7MiB，占总量约 2.4%），通过 HTTP Range 并发拉取，避免一次性下载全部 21 个分片（约 295MiB）。
+3. `mountLazyAssets()` 在 `/libsdl/krkrsdl2` 下用 `FS.createDataFile` 建立完整的 MEMFS 占位节点与目录树，再替换索引文件节点的 `node_ops.getattr`（返回真实文件大小）和 `stream_ops.open/read`：
+   - 已预取的启动脚本直接命中节点缓存；
+   - 未预取的图片、音频、字体、PSB 场景等，在引擎首次 `open()` 时通过**同步 XMLHttpRequest + `Range: bytes=offset-(offset+size-1)`** 只取该文件的字节段并缓存到节点上，后续读取零网络请求。
+   - 非索引文件（如引擎写的 `nekopara-error.log`）保持原生 MEMFS 行为，避免破坏引擎写日志能力。
+4. 若静态服务器不支持 Range（返回 200），运行时退化为整包下载并缓存该分片，仍保证正确性。`web/serve.mjs` 完整支持单区间 Range、后缀 Range、416 响应与路径安全校验。
 
-配合 `resource-runtime.mjs` 的**场景预取**逻辑：轮询 `kag.conductor.curStorage` + `world_object.player.curSceneName`，提前拉取下一场景所需资源。
+**权衡**：Emscripten 的 `FS` API 是同步的，无法在 `read` 中 `await fetch`；主线程同步 XHR 虽已被浏览器标记 deprecated，但在同源本地服务场景下可用且无需 COOP/COEP 头。Chrome/Firefox 禁止同步 XHR 设置 `responseType`，因此使用 `overrideMimeType('text/plain; charset=x-user-defined')` 让 `responseText` 逐字符保留原始字节后再转回 `Uint8Array`。若未来迁移到 Web Worker 或需要完全异步，可改用参考项目的 `ResourceStore` + 场景预取模式（轮询 `kag.conductor.curStorage` + `world_object.player.curSceneName` 提前拉取下一场景依赖）。
 
-**NEKOPARA 适配点**：场景是 PSB 容器，场景名不等于文件名，需要额外维护 `场景名 → scn 文件 → 依赖资源` 的映射表（构建期生成，随 index 一起分发）。
+**资源重建**：`web/assets/` 属于构建产物（已在 `.gitignore` 中排除），每次修改 `engine/gamedata` 后需重新执行 `node engine/build-web-assets.mjs` 同步分片与索引。
+
+**测试**：`npm test`（或 `node --test tests/*.test.mjs`）覆盖索引校验、分片打包一致性、HTTP Range/路径安全、按需加载与首帧检测；`node engine/browser-test.mjs` 可在本地 Chrome 下做真实启动观测。
+
+**启动界面生命周期**：`installFirstFrameDetector()` 挂钩 WebGL 的 `drawArrays` / `drawElements` 等绘制调用，确认目标 canvas 真正渲染（双 `requestAnimationFrame` 后）才隐藏 `#boot`；不再使用固定 1.5s 定时器。启动失败时 `showError()` 会重新显示遮罩并阻止隐藏，45s 无绘制时给出等待提示而非假装启动成功。
 
 ### 3.4 场景层：PSB 解析（已实测验证）
 
