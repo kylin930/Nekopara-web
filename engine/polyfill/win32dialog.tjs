@@ -1,0 +1,267 @@
+// polyfill/win32dialog.tjs
+//
+// Web 移植用：提供 win32dialog.dll 中 WIN32Dialog 类与 Windows 控件常量的
+// 等价实现。原版为 Windows 原生对话框组件，浏览器没有对应 API，
+// 这里用 window.alert / window.confirm 模拟其行为。
+//
+// 由 k2compat 的 requireWIN32Dialog() 在 DLL 缺失时回退加载。
+
+// ---- MessageBox 标志与返回值（与 Windows 一致） ----
+global.MB_OK = 0x00000000;
+global.MB_OKCANCEL = 0x00000001;
+global.MB_ABORTRETRYIGNORE = 0x00000002;
+global.MB_YESNO = 0x00000004;
+global.MB_YESNOCANCEL = 0x00000003;
+global.MB_RETRYCANCEL = 0x00000005;
+global.MB_ICONERROR = 0x00000010;
+global.MB_ICONQUESTION = 0x00000020;
+global.MB_ICONWARNING = 0x00000030;
+global.MB_ICONINFORMATION = 0x00000040;
+global.MB_ICONASTERISK = 0x00000040;
+global.MB_ICONHAND = 0x00000010;
+global.MB_ICONSTOP = 0x00000010;
+global.MB_RTLREADING = 0x00000020;
+global.MB_SETFOREGROUND = 0x00010000;
+global.MB_TOPMOST = 0x00040000;
+
+global.IDOK = 1;
+global.IDCANCEL = 2;
+global.IDABORT = 3;
+global.IDRETRY = 4;
+global.IDIGNORE = 5;
+global.IDYES = 6;
+global.IDNO = 7;
+
+global.ICC_USEREX_CLASSES = 0x00000001;
+global.ICC_STANDARD_CLASSES = 0x00004000;
+
+// ---- 窗口样式 (WS_*) ----
+global.WS_OVERLAPPEDWINDOW = 0x00CF0000;
+global.WS_POPUP = 0x80000000;
+global.WS_CHILD = 0x40000000;
+global.WS_MINIMIZE = 0x20000000;
+global.WS_VISIBLE = 0x10000000;
+global.WS_DISABLED = 0x08000000;
+global.WS_CLIPSIBLINGS = 0x04000000;
+global.WS_CLIPCHILDREN = 0x02000000;
+global.WS_MAXIMIZE = 0x01000000;
+global.WS_CAPTION = 0x00C00000;
+global.WS_BORDER = 0x00800000;
+global.WS_DLGFRAME = 0x00400000;
+global.WS_VSCROLL = 0x00200000;
+global.WS_HSCROLL = 0x00100000;
+global.WS_SYSMENU = 0x00080000;
+global.WS_THICKFRAME = 0x00040000;
+global.WS_GROUP = 0x00020000;
+global.WS_TABSTOP = 0x00010000;
+global.WS_MINIMIZEBOX = 0x00020000;
+global.WS_MAXIMIZEBOX = 0x00010000;
+global.WS_OVERLAPPED = 0x00000000;
+global.WS_POPUPWINDOW = 0x80000000;
+
+// ---- 扩展窗口样式 (WS_EX_*) ----
+global.WS_EX_DLGMODALFRAME = 0x00000001;
+global.WS_EX_NOPARENTNOTIFY = 0x00000004;
+global.WS_EX_TOPMOST = 0x00000008;
+global.WS_EX_ACCEPTFILES = 0x00000010;
+global.WS_EX_TRANSPARENT = 0x00000020;
+global.WS_EX_MDICHILD = 0x00000040;
+global.WS_EX_TOOLWINDOW = 0x00000080;
+global.WS_EX_WINDOWEDGE = 0x00000100;
+global.WS_EX_CLIENTEDGE = 0x00000200;
+global.WS_EX_CONTEXTHELP = 0x00000400;
+global.WS_EX_RIGHT = 0x00001000;
+global.WS_EX_RTLREADING = 0x00002000;
+global.WS_EX_LEFTSCROLLBAR = 0x00004000;
+global.WS_EX_CONTROLPARENT = 0x00010000;
+global.WS_EX_STATICEDGE = 0x00020000;
+global.WS_EX_APPWINDOW = 0x00040000;
+
+// ---- 编辑框样式 (ES_*) ----
+global.ES_LEFT = 0x0000;
+global.ES_CENTER = 0x0001;
+global.ES_RIGHT = 0x0002;
+global.ES_MULTILINE = 0x0004;
+global.ES_UPPERCASE = 0x0008;
+global.ES_LOWERCASE = 0x0010;
+global.ES_PASSWORD = 0x0020;
+global.ES_AUTOVSCROLL = 0x0040;
+global.ES_AUTOHSCROLL = 0x0080;
+global.ES_NOHIDESEL = 0x0100;
+global.ES_OEMCONVERT = 0x0400;
+global.ES_READONLY = 0x0800;
+global.ES_WANTRETURN = 0x1000;
+global.ES_NUMBER = 0x2000;
+
+// ---- 按钮样式 (BS_*) ----
+global.BS_PUSHBUTTON = 0x00000000;
+global.BS_DEFPUSHBUTTON = 0x00000001;
+global.BS_CHECKBOX = 0x00000002;
+global.BS_AUTOCHECKBOX = 0x00000003;
+global.BS_RADIOBUTTON = 0x00000004;
+global.BS_AUTORADIOBUTTON = 0x00000009;
+global.BS_GROUPBOX = 0x00000007;
+global.BS_USERBUTTON = 0x00000008;
+global.BS_ASTEXT = 0x00000005;
+global.BS_ICON = 0x00000003;
+global.BS_PUSHLIKE = 0x00001000;
+global.BS_FLAT = 0x00008000;
+
+// ---- 静态控件样式 (SS_*) ----
+global.SS_LEFT = 0x00000000;
+global.SS_CENTER = 0x00000001;
+global.SS_RIGHT = 0x00000002;
+global.SS_ICON = 0x00000003;
+global.SS_BITMAP = 0x0000000E;
+global.SS_OWNERDRAW = 0x0000000D;
+global.SS_SUNKEN = 0x00001000;
+global.SS_BLACKRECT = 0x00000004;
+global.SS_GRAYFRAME = 0x00000005;
+global.SS_GRAYEDTEXT = 0x00000007;
+global.SS_CENTERIMAGE = 0x00000200;
+
+// ---- 通用对话框 (DS_*) ----
+global.DS_MODALFRAME = 0x00000001;
+global.DS_NOIDLEMSG = 0x00000002;
+global.DS_SETFONT = 0x00000040;
+global.DS_FIXEDSYS = 0x00000080;
+global.DS_CENTER = 0x00000800;
+global.DS_CENTERMOUSE = 0x00001000;
+global.DS_SHELLFONT = 0x00000048;
+
+// ---- 编辑框消息 (EM_*) ----
+global.EM_GETSEL = 0x00B0;
+global.EM_SETSEL = 0x00B1;
+global.EM_GETRECT = 0x00B2;
+global.EM_SETRECT = 0x00B3;
+global.EM_SCROLLCARET = 0x00B7;
+global.EM_LINESCROLL = 0x00B6;
+global.EM_SCROLL = 0x00B5;
+global.EM_GETMODIFY = 0x00B8;
+global.EM_SETMODIFY = 0x00B9;
+global.EM_GETCOUNT = 0x00BA;
+global.EM_SETREADONLY = 0x00CF;
+global.EM_SETLIMITTEXT = 0x00C5;
+global.EM_LIMITTEXT = 0x00C5;
+
+// ---- 按钮消息 (BM_*) ----
+global.BM_GETCHECK = 0x00F0;
+global.BM_SETCHECK = 0x00F1;
+global.BM_GETSTATE = 0x00F2;
+global.BM_SETSTATE = 0x00F3;
+
+// ---- 窗口显示 (SW_*) ----
+global.SW_HIDE = 0;
+global.SW_SHOWNORMAL = 1;
+global.SW_SHOWMINIMIZED = 2;
+global.SW_SHOWMAXIMIZED = 3;
+global.SW_SHOWNOACTIVATE = 4;
+global.SW_SHOW = 5;
+global.SW_MINIMIZE = 6;
+global.SW_SHOWMAMIMIZED = 7;
+global.SW_SHOWNA = 8;
+global.SW_SHOWMAXIMIZED = 3;
+
+global.GWL_STYLE = -16;
+global.GWL_EXSTYLE = -20;
+global.GWL_HWNDPARENT = -8;
+
+// 对话框模板的头部与条目条目。
+// 原版 win32dialog.tjs 通过 global.WIN32Dialog.Header 取用，
+// 因此这里定义全局类，并在类里以静态成员的形式暴露。
+class WIN32DialogHeader
+{
+	function WIN32DialogHeader() {
+		this.title = "";
+		this.items = [];
+	}
+}
+
+class WIN32DialogItems
+{
+	function WIN32DialogItems() {
+		this.count = 0;
+	}
+}
+
+class WIN32Dialog {
+
+	// Windows 通用控件初始化，浏览器无需处理
+	function initCommonControlsEx(flags) { return 0; }
+
+	// 在浏览器里用原生 confirm/alert 模拟消息框
+	function messageBox(owner, text, caption, flags) {
+		caption = "" if (typeof caption != "String");
+		text = "" if (typeof text != "String");
+		var msg = caption.length ? (caption + "\n\n" + text) : text;
+
+		var wantsYesNo       = (flags & MB_YESNO) == MB_YESNO;
+		var wantsYesNoCancel = (flags & MB_YESNOCANCEL) == MB_YESNOCANCEL;
+		var wantsOkCancel    = (flags & MB_OKCANCEL) == MB_OKCANCEL;
+
+		if (wantsYesNo || wantsYesNoCancel) {
+			var ok = window.confirm(msg);
+			if (wantsYesNo) return ok ? IDYES : IDNO;
+			// Yes/No/Cancel 三选一：confirm 只能给出 Yes/No，
+			// 用 prompt 补一个 Cancel 出口。
+			var r = window.prompt(msg + "\n\n[Cancel 取消]", ok ? "Yes" : "No");
+			if (r === null) return IDCANCEL;
+			r = r.toLowerCase();
+			if (r == "yes" || r == "y") return IDYES;
+			if (r == "no" || r == "n") return IDNO;
+			return IDCANCEL;
+		}
+		if (wantsOkCancel) {
+			return window.confirm(msg) ? IDOK : IDCANCEL;
+		}
+		window.alert(msg);
+		return IDOK;
+	}
+
+	// 字符串 / 字节缓冲，供模板数据绑定使用
+	function Blob(size) {
+		this.size = size;
+		this.buffer = "";
+	}
+	function getStringAddress(index) { return ""; }
+	function getOctetAddress(index) { return 0; }
+
+	// 画刷与位图：浏览器端不使用 GDI，仅提供空实现以满足类型检查
+	function SolidBrush(color) { this.color = color; }
+	function Bitmap(layer) { this.layer = layer; }
+
+	// 模板头与条目。原版 data/system/win32dialog.tjs 里
+	//   var Header = global.WIN32Dialog.Header;
+	// 会从基类取这两个成员，所以它们必须是类级别的静态成员，
+	// 指向下面定义的全局类。
+
+	// 对话框本体：Web 端不创建原生窗口
+	function WIN32Dialog(owner) {
+		this.owner = owner;
+		this.visible = false;
+		// 原生 DLL 提供的属性：true 表示无模态对话框
+		this.modeless = false;
+	}
+	function finalize() {}
+	function show(owner) { this.visible = true; }
+	function hide() { this.visible = false; }
+	function close() { this.visible = false; }
+	function setCaption(caption) { this.caption = caption; }
+	function getCaption() { return this.caption; }
+	function addAllBitmap() {}
+	function removeAllBitmap() {}
+}
+
+// 原生 win32dialog.dll 提供的全局函数：返回字体度量单位。
+// k2compat_modeless.tjs 用它把对话框尺寸换算为像素。
+global.getBaseUnits = function() {
+	return %[ h: 1, v: 1 ];
+};
+
+// 把模板类挂到 WIN32Dialog 上，供原版脚本取用。
+// TJS2 的类不是 JS 对象，类体外的赋值在类注册完成前执行会失效，
+// 因此由 startup.tjs 在 polyfill 加载完毕后调用下面的初始化函数。
+global.WIN32DialogInstallTemplateClasses = function() {
+	global.WIN32Dialog.Header = WIN32DialogHeader;
+	global.WIN32Dialog.Items = WIN32DialogItems;
+};

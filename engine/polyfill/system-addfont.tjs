@@ -1,0 +1,33 @@
+// polyfill/system-addfont.tjs
+//
+// Web 移植用：补齐 addFont.dll 提供的 System.addFont。
+//
+// 原版 addFont.dll 让脚本可以把存储中的 TTF/OTF 注册进系统的字体列表。
+// Kirikiri Z 的 Font.addFont（Layer.font 的静态方法）提供同样的能力，
+// 这里把 System.addFont 转发过去。
+//
+// 注意：System 是引擎的原生类，无法直接加成员，
+// 因此借助 TJS2 的对象模型把方法挂上去。
+
+if (typeof global.System != "undefined" && typeof global.System.addFont != "Object")
+{
+	// 引擎的 Font 类在 Layer 初始化后才有；延迟到真正调用时再取。
+	global.System.addFont = function(storage, /*opt*/ force) {
+		var FontClass = global.Font;
+		if (typeof FontClass == "undefined" || typeof FontClass.addFont != "Object")
+		{
+			// Font 类尚未就绪时静默跳过：字体注册失败不应中断游戏。
+			Debug.notice("System.addFont: Font.addFont unavailable, skipped: " + storage);
+			return false;
+		}
+		try
+		{
+			return FontClass.addFont(storage, force) !== false;
+		}
+		catch (e)
+		{
+			Debug.notice("System.addFont failed: " + e.message);
+			return false;
+		}
+	};
+}

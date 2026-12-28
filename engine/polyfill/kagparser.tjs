@@ -1,0 +1,20 @@
+// polyfill/kagparser.tjs
+//
+// Web 移植用：KAGParserEx.dll 的等价实现。
+// 原版 DLL 提供 KAGParser.store / KAGParser.restore 两个方法，
+// 用于在调试器里保存与恢复执行现场。
+// Web 版不提供调试器，因此这两个操作退化为无副作用的桩。
+//
+// 注意：conductor.tjs 在启动时会读取 global.KAGParser，
+// 所以这个文件必须在引擎初始化之前加载。
+
+var _kagParserStore = function() {
+	return %[];
+};
+var _kagParserRestore = function(arg) {
+	return void;
+};
+
+global.KAGParser = %[];
+global.KAGParser.store = _kagParserStore;
+global.KAGParser.restore = _kagParserRestore;

@@ -1,0 +1,372 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="color-scheme" content="dark">
+<title>ネコぱら vol.1</title>
+<style>
+  :root{
+    --sw:1280px; --sh:720px; --cw:1280px; --ch:720px; --k:1;
+    --ink:#0b0a10; --text:#ece9f2; --dim:#9b93ae; --line:#ffffff18; --gold:#e3c98d;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%;margin:0;overflow:hidden;background:var(--ink);color:var(--text);
+    font:14px/1.6 "Noto Sans CJK SC","Source Han Sans SC","PingFang SC",system-ui,sans-serif;
+    -webkit-font-smoothing:antialiased;overscroll-behavior:none;
+    -webkit-tap-highlight-color:transparent}
+  body{background:
+      radial-gradient(1100px 620px at 50% -12%, #2a1848 0%, #0000 62%),
+      radial-gradient(820px 460px at 88% 112%, #3a1230 0%, #0000 66%),
+      var(--ink)}
+  #app{position:fixed;inset:0;display:grid;place-items:center;overflow:hidden;
+    padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px)
+            env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px)}
+  #stage{position:relative;width:var(--sw);height:var(--sh);overflow:hidden;background:#000;
+    box-shadow:0 0 0 1px #ffffff10, 0 24px 80px #000a}
+  #screen{position:absolute;left:50%;top:50%;width:var(--cw);height:var(--ch);
+    transform:translate(-50%,-50%) scale(var(--k));transform-origin:center}
+  #canvas{display:block;width:100%!important;height:100%!important;max-width:none!important;
+    max-height:none!important;background:#000;outline:0;touch-action:manipulation;
+    -webkit-user-select:none;user-select:none}
+
+  /* 仅用于加载阶段的极简状态条；游戏画面出现后即隐藏 */
+  #boot{position:absolute;inset:0;z-index:20;display:grid;place-items:center;
+    background:#07060bef;transition:opacity .3s ease}
+  #boot.done{opacity:0;pointer-events:none}
+  .bootbox{width:min(420px,86vw);text-align:center}
+  .bootmsg{font-size:12px;letter-spacing:.08em;color:var(--dim);margin-bottom:14px}
+  .bar{position:relative;height:2px;background:#ffffff1a;overflow:hidden;border-radius:2px}
+  .bar>.fill{position:absolute;inset:0 auto 0 0;width:0;border-radius:2px;
+    background:linear-gradient(90deg,#8b5cf6,var(--gold));transition:width .25s ease}
+  .bar.indet>.fill{width:34%!important;animation:slide 1.6s cubic-bezier(.45,0,.55,1) infinite}
+  @keyframes slide{from{left:-34%}to{left:100%}}
+  #err{display:none;margin-top:16px;padding:12px 14px;border:1px solid #ff7a7a40;border-radius:10px;
+    background:#ff7a7a0f;text-align:left;font:12px/1.7 ui-monospace,monospace;
+    color:#f0d8d8;word-break:break-word;max-height:40vh;overflow:auto}
+
+  /* 右上角操作条：全屏 / 日志 */
+  #hud{position:absolute;z-index:24;top:10px;right:10px;display:flex;gap:6px;
+    opacity:.35;transition:opacity .2s}
+  #hud:hover{opacity:1}
+  #hud button{width:30px;height:30px;border-radius:8px;border:1px solid var(--line);
+    background:#151619dd;color:var(--text);cursor:pointer;font-size:13px;line-height:1;
+    display:grid;place-items:center;backdrop-filter:blur(12px)}
+  #hud button:hover{background:#22242acc}
+  #log{position:absolute;z-index:30;inset:auto 10px 10px 10px;max-height:42vh;overflow:auto;
+    display:none;padding:10px 12px;border-radius:10px;border:1px solid var(--line);
+    background:#0f0f14e8;color:#cfc7e0;font:11px/1.6 ui-monospace,monospace;
+    white-space:pre-wrap;word-break:break-word;backdrop-filter:blur(12px)}
+  #log.on{display:block}
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="stage">
+    <div id="screen">
+      <canvas id="canvas" width="1280" height="720" tabindex="-1"></canvas>
+    </div>
+    <div id="hud">
+      <button id="btnFull" title="全屏 (Alt+Enter)">⛶</button>
+      <button id="btnLog" title="日志 (`)">≡</button>
+    </div>
+    <div id="log"></div>
+    <div id="boot">
+      <div class="bootbox">
+        <div class="bootmsg" id="bootMsg">正在载入资源…</div>
+        <div class="bar indet" id="bar"><div class="fill" id="fill"></div></div>
+        <div id="err"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="./engine/krkrsdl2.js"></script>
+<script>
+(() => {
+  const el = id => document.getElementById(id);
+  const canvas = el('canvas'), boot = el('boot'), bootMsg = el('bootMsg');
+  const bar = el('bar'), fill = el('fill'), errBox = el('err'), logBox = el('log');
+
+  const logs = [];
+  window.__nekoparaLogs = logs;
+  const log = s => {
+    logs.push(String(s));
+    if (logs.length > 800) logs.splice(0, 200);
+    logBox.textContent = logs.slice(-400).join('\n');
+    logBox.scrollTop = logBox.scrollHeight;
+  };
+  window.addEventListener('error', e => log('JS ERROR ' + (e.message || e)));
+  window.addEventListener('unhandledrejection', e => log('PROMISE ' + (e.reason?.message || e.reason)));
+
+  const showError = msg => {
+    boot.classList.remove('done');
+    bootMsg.textContent = '启动失败';
+    errBox.style.display = 'block';
+    errBox.textContent = String(msg).slice(0, 2000);
+    bar.classList.add('indet');
+  };
+
+  // ---- 资源层：按需从 .pack 分片读取 ----
+  const ASSETS = new URL('./assets/', location.href).href;
+  let index = null;
+  const fileMap = new Map();
+  const fileCache = new Map();
+  const pending = new Map();
+
+  async function loadIndex() {
+    const r = await fetch(ASSETS + 'index.json', { cache: 'no-cache' });
+    if (!r.ok) throw new Error('无法载入资源索引 HTTP ' + r.status);
+    index = await r.json();
+    for (const f of index.files) fileMap.set(f.path.toLowerCase(), f);
+    return index;
+  }
+
+  function fetchRange(pack, offset, size) {
+    const url = ASSETS + pack;
+    const r = fetch(url, { headers: { Range: `bytes=${offset}-${offset + size - 1}` } });
+    return r.then(async res => {
+      // 服务器不支持 Range 时退化为整包下载
+      if (res.status === 200) {
+        const buf = await res.arrayBuffer();
+        return new Uint8Array(buf, offset, size);
+      }
+      if (!res.ok) throw new Error(`读取 ${pack} HTTP ${res.status}`);
+      const buf = await res.arrayBuffer();
+      return new Uint8Array(buf);
+    });
+  }
+
+  function readFile(path) {
+    const key = path.toLowerCase();
+    if (fileCache.has(key)) return Promise.resolve(fileCache.get(key));
+    if (pending.has(key)) return pending.get(key);
+    const meta = fileMap.get(key);
+    if (!meta) {
+      // 不存在的文件返回 null，交由引擎按"不存在"处理
+      const p = Promise.resolve(null);
+      pending.set(key, p);
+      return p;
+    }
+    const p = fetchRange(meta.pack, meta.offset, meta.size)
+      .then(data => { fileCache.set(key, data); pending.delete(key); return data; })
+      .catch(err => { pending.delete(key); throw err; });
+    pending.set(key, p);
+    return p;
+  }
+
+  // ---- 虚拟文件系统：把 /libsdl/krkrsdl2 挂成惰性资源目录 ----
+  // Emscripten 的 FS API 是同步的（FS.open/open 必须立刻返回数据），
+  // 因此资源必须在引擎启动前载入 MEMFS。
+  // 目录结构用惰性节点表示缺失文件（抛 ErrnoError 44 = ENOENT）。
+  async function mountResources(FS, bootFiles) {
+    // 目录必须带上 S_IFDIR 类型位，否则 FS.isDir() 会返回 false，
+    // 引擎的 POSIX opendir() 也无法列出内容。
+    for (const d of ['/libsdl', '/libsdl/krkrsdl2']) {
+      try { FS.mkdir(d, 0o40777); } catch (e) {}
+    }
+
+    // 目录树
+    const dirChildren = new Map();
+    const ensureDir = (dirPath) => {
+      if (!dirChildren.has(dirPath)) dirChildren.set(dirPath, new Map());
+      return dirChildren.get(dirPath);
+    };
+    ensureDir('/libsdl/krkrsdl2');
+    for (const f of index.files) {
+      const parts = f.path.split('/');
+      const fileName = parts.pop();
+      let cur = '/libsdl/krkrsdl2';
+      for (const p of parts) { cur += '/' + p; ensureDir(cur); }
+      dirChildren.get(cur).set(fileName, f.path);
+    }
+
+    // 分片缓存：同一分片只取一次
+    const packCache = new Map();
+    async function packBuffer(name) {
+      if (packCache.has(name)) return packCache.get(name);
+      const p = fetch(ASSETS + name).then(r => {
+        if (!r.ok) throw new Error('读取分片 ' + name + ' HTTP ' + r.status);
+        return r.arrayBuffer();
+      });
+      packCache.set(name, p);
+      return p;
+    }
+
+    // 并发预取所有分片（分片之间互不依赖，可并行下载）
+    const packNames = [...new Set(index.files.map(f => f.pack))];
+    bootMsg.textContent = '正在下载资源分片… 0/' + packNames.length;
+    let packsDone = 0;
+    await Promise.all(packNames.map(async name => {
+      await packBuffer(name);
+      packsDone++;
+      fill.style.width = Math.round(packsDone / packNames.length * 90) + '%';
+      bootMsg.textContent = '正在下载资源分片… ' + packsDone + '/' + packNames.length;
+    }));
+
+    // 写入 MEMFS：createDataFile 直接引用分片缓冲区的视图，不复制数据
+    log('开始写入 MEMFS，共 ' + index.files.length + ' 个文件');
+    const total = index.files.length;
+    let loaded = 0;
+    const BATCH = 256;
+    for (let i = 0; i < index.files.length; i += BATCH) {
+      const slice = index.files.slice(i, i + BATCH);
+      const bufs = await Promise.all(slice.map(async f => {
+        const buf = await packBuffer(f.pack);
+        return new Uint8Array(buf, f.offset, f.size);
+      }));
+      slice.forEach((f, k) => {
+        try {
+          const full = '/libsdl/krkrsdl2/' + f.path;
+          const parent = full.slice(0, full.lastIndexOf('/'));
+          const name = full.slice(full.lastIndexOf('/') + 1);
+          // 确保父目录存在（S_IFDIR 类型位必须带上，否则 stat() 判断不出是目录）
+          let acc = '';
+          for (const seg of parent.split('/').filter(Boolean)) {
+            acc += '/' + seg;
+            try { FS.mkdir(acc, 0o40777); } catch (e) { /* 已存在 */ }
+          }
+          // createDataFile 的签名是 (parent, name, data)，不是 (path, data)
+          FS.createDataFile(parent, name, bufs[k], true, true, true);
+        } catch (e) {
+          log('MOUNT FAIL ' + f.path + ': ' + (e && e.message || e));
+        }
+        loaded++;
+      });
+      fill.style.width = Math.round(90 + loaded / total * 10) + '%';
+      bootMsg.textContent = '正在载入游戏数据… ' + loaded + '/' + total;
+      await new Promise(r => setTimeout(r, 0));
+    }
+    log('MEMFS 写入完成');
+
+    // 惰性目录：登记目录节点，使不存在路径返回 ENOENT
+    for (const [dirPath, kids] of dirChildren) {
+      if (dirPath === '/libsdl/krkrsdl2') continue;
+      try { FS.mkdir(dirPath); } catch (e) {}
+    }
+  }
+
+  // ---- 引擎启动 ----
+  async function startEngine() {
+    try {
+      bootMsg.textContent = '正在载入资源索引…';
+      await loadIndex();
+
+      bootMsg.textContent = '正在启动引擎…';
+      const mod = {
+        // -debugwin=no 关闭调试控制台：原版的调试控制台是一个 modeless
+        // 对话框（依赖 Win32 插件），在浏览器里无法显示，而且在异常处理器
+        // 中访问它会引发二次崩溃。
+        arguments: ['/libsdl/krkrsdl2/', '-debugwin=no', '-gclim=32'],
+        canvas,
+        locateFile: (p) => p.endsWith('.wasm')
+          ? new URL('./engine/krkrsdl2.wasm', location.href).href
+          : p,
+        print: log,
+        printErr: (s) => log('ERR ' + s),
+        setStatus: (s) => { if (s) log('STATUS ' + s); },
+        preRun: [],
+        postRun: () => log('postRun 回调执行'),
+        onRuntimeInitialized() {
+          log('引擎已初始化');
+        },
+        onAbort: (m) => { log('ABORT: ' + m); showError('引擎中断: ' + m); },
+      };
+      window.Module = mod;
+
+      // Emscripten 7.x 的 run() 顺序为：
+      //   preRun() -> await resolveRunDependencies() -> initRuntime() -> callMain()
+      // preRun() 在最开头同步执行并立即调用 onPreRuns 回调，早于
+      // await resolveRunDependencies()。因此在回调里挂上运行依赖，
+      // 即可把引擎的启动推迟到资源挂载完成之后。
+      // 实测：instantiate 之前能否拿到 FS
+      // Emscripten 的 preRun() 在 run() 的最开头同步执行，且早于
+      // await resolveRunDependencies()。在 preRun 回调里挂上运行依赖，
+      // 即可把引擎的启动推迟到资源挂载完成之后。
+      mod.preRun.push(() => {
+        log('preRun 回调执行');
+        mod.addRunDependency('assets');
+        mountResources(mod.FS || window.Module.FS).then(() => {
+          log('资源挂载完成');
+          mod.removeRunDependency('assets');
+        }).catch(e => {
+          mod.removeRunDependency('assets');
+          showError('资源挂载失败: ' + (e && e.stack || e));
+        });
+      });
+
+      const inst = await instantiate_krkrsdl2_module(mod);
+      log('引擎实例已创建');
+      try {
+        const f = mod.FS.readFile('/libsdl/krkrsdl2/poly.log', { encoding: 'utf8' });
+        log('POLYLOG: ' + f);
+      } catch (e) { log('POLYLOG 读取失败: ' + (e && e.message)); }
+      // 验证 MEMFS 的目录结构
+      try {
+        const names = mod.FS.readdir('/libsdl/krkrsdl2');
+        log('readdir(/libsdl/krkrsdl2) -> ' + names.length + ' 项: ' + names.slice(0,10).join(','));
+        const st = mod.FS.stat('/libsdl/krkrsdl2');
+        log('stat: mode=' + st.mode.toString(8) + ' isDir=' + mod.FS.isDir('/libsdl/krkrsdl2'));
+        log('isDir(mode)=' + (typeof mod.FS.isDir));
+        const node = mod.FS.lookupPath('/libsdl/krkrsdl2').node;
+        log('node.mode=' + node.mode.toString(8));
+        log('S_IFDIR check: (mode & 61440)=' + (node.mode & 61440) + ' == 16384 ? ' + ((node.mode & 61440) === 16384));
+        const st2 = mod.FS.stat('/libsdl/krkrsdl2/startup.tjs');
+        log('startup.tjs: size=' + st2.size + ' mode=' + st2.mode.toString(8) +
+            ' S_IFREG=' + ((st2.mode & 61440) === 32768) +
+            ' isFile=' + mod.FS.isFile('/libsdl/krkrsdl2/startup.tjs'));
+        log('node.mode=' + mod.FS.lookupPath('/libsdl/krkrsdl2/startup.tjs').node.mode.toString(8));
+      } catch (e) { log('FS 检查异常: ' + (e && e.message)); }
+
+      // 引擎启动后隐藏加载条
+      setTimeout(() => { boot.classList.add('done'); canvas.focus(); }, 1500);
+
+      // 检测首帧：引擎输出画面后隐藏加载条
+      const probe = () => {
+        const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
+        boot.classList.add('done');
+        canvas.focus();
+      };
+      setTimeout(probe, 1500);
+    } catch (e) {
+      showError((e && e.stack) || (e && e.message) || JSON.stringify(e));
+      log('BOOT ' + ((e && e.stack) || e));
+    }
+  }
+
+  // ---- 画面尺寸自适应 ----
+  function fit() {
+    const app = el('app');
+    const cs = getComputedStyle(app);
+    const padX = parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight);
+    const padY = parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom);
+    const w = Math.max(1, app.clientWidth - (padX || 0));
+    const h = Math.max(1, app.clientHeight - (padY || 0));
+    let i = Math.min(w / 16, h / 9);
+    const sw = Math.max(1, Math.floor(16 * i));
+    const sh = Math.max(1, Math.round(9 * sw / 16));
+    document.documentElement.style.setProperty('--sw', sw + 'px');
+    document.documentElement.style.setProperty('--sh', sh + 'px');
+    if (sw !== fit.last) {
+      fit.last = sw;
+      window.dispatchEvent(new Event('resize'));
+    }
+  }
+  window.addEventListener('resize', fit);
+
+  el('btnFull').onclick = async () => {
+    if (document.fullscreenElement) await document.exitFullscreen();
+    else await document.documentElement.requestFullscreen();
+  };
+  el('btnLog').onclick = () => logBox.classList.toggle('on');
+  window.addEventListener('keydown', e => {
+    if (e.altKey && e.key === 'Enter') { e.preventDefault(); el('btnFull').click(); }
+    else if (e.key === '`') { e.preventDefault(); logBox.classList.toggle('on'); }
+  });
+
+  fit();
+  startEngine();
+})();
+</script>
+</body>
+</html>

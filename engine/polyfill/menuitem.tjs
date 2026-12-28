@@ -1,0 +1,49 @@
+// polyfill/menuitem.tjs
+//
+// Web 移植用：menu.dll 的 MenuItem 类的等价实现。
+// 原版 menu.dll 提供 MenuItem（菜单项）与 Window.menu（弹出菜单）。
+// 浏览器的原生菜单由外壳层负责，这里提供一个行为等价的最小实现，
+// 足以让 k2compat 与系统菜单脚本正常运行。
+//
+// 注意：k2compat 的 onBeforeWindowExLink() 会先创建一个空的 MenuItem，
+// 因此这里只在类尚不存在时才定义。
+
+if (typeof global.MenuItem == "undefined")
+{
+	global.MenuItem = function() {
+		this.caption = "";
+		this.checked = false;
+		this.enabled = true;
+		this.group = 0;
+		this.radio = false;
+		this.shortcut = "";
+		this.visible = true;
+		this.parent = void;
+		this.children = [];
+		this.window = void;
+		this.index = -1;
+	};
+}
+
+if (typeof global.Window != "undefined" && typeof global.Window.menu != "Object")
+{
+	// Window.menu：弹出菜单。Web 端把菜单项交给外壳层处理。
+	global.Window.menu = function(items, /*opt*/ result, /*opt*/ onMenuSelect) {
+		if (typeof items == "Array" && items.count > 0)
+		{
+			// 逐项回调，模拟原生菜单的返回值。
+			for (var i = 0; i < items.count; i++)
+			{
+				var it = items[i];
+				if (it && it.enabled && typeof onMenuSelect == "Object")
+				{
+					if (typeof it.select == "Object")
+					{
+						it.select();
+					}
+				}
+			}
+		}
+		return result !== void ? result : -1;
+	};
+}

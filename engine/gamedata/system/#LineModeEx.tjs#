@@ -1,0 +1,837 @@
+/**
+ * LineMode 拡張版
+ */
+class TagQueue {
+	function TagQueue() {
+	}
+	var nexttags = [];
+	var pendings = [];
+	function clear() {
+		nexttags.clear();
+		pendings.clear();
+	}
+	function hasData() {
+		return pendings.count > 0 || nexttags.count > 0;
+	}
+	function getNextTag() {
+		if (nexttags.count > 0) {
+			return nexttags.shift();
+		}
+		if (pendings.count > 0) {
+			return pendings.shift();
+		}
+	}
+	function addNextTag() { enqueueNextTag(copyTag(...)); }
+	function enqueueNextTag() { nexttags.push(...); }
+	function addTag() { enqueueTag(copyTag(...)); }
+	function enqueueTag() { pendings.push(...); }
+
+	function store(cd) {
+		var tag;
+		while ((tag = getNextTag()) !== void) {
+			cd.enqueueTag(tag);
+		}
+	}
+};
+
+class LineModeLine {
+
+	// ある行の前にあるコマンド＋その行データ末尾までを一時蓄積してから処理を流す
+	// ラインモードのタグの蓄積先
+	var commandtags = [];
+	var linetags = [];
+	var dispnametag; // dispnameタグの記録
+	var startlinetag; // flushlineタグの記録
+	var lasttag; // 行末でに指定されたタグ
+	
+	function LineModeLine() {
+	}
+
+	function hasLine() {
+		return linetags.count > 0;
+	}
+
+	function hasData() {
+		return linetags.count > 0 || commandtags.count;
+	}
+
+	function initCommand() {
+		if (commandtags.count == 0) {
+			_addCommandTag("startline");
+		}
+	}
+	
+	function addCommand(e) {
+		initCommand();
+		commandtags.add(e);
+	}
+
+	function _addParseTag(name, elm, runLine, runCount) {
+		var e = %[];
+		var taglist = [];
+		_copyTag(e, taglist, elm);
+		taglist.unshift("tagname");
+		e.tagname = name if name !== void;
+		e.taglist = taglist;
+		e.runLine = runLine if runLine !== void;
+		e.runCount = runCount if runCount !== void;
+		return e;
+	}
+
+	function addParseTag(name, elm, runLine, runCount) {
+		initCommand();
+		var e = _addParseTag(name, elm, runLine, runCount);
+		dispnametag = e if name == "dispname";
+		linetags.add(e);
+	}
+
+	function _addCommandTag(name, elm, runLine, runCount) {
+		var e = _addParseTag(name, elm, runLine, runCount);
+		startlinetag = e if name == "startline";
+		commandtags.add(e);
+	}
+
+	function addCommandTag(name, elm, runLine, runCount) {
+		initCommand();
+		_addCommandTag(name, elm, runLine, runCount);
+	}
+	
+	function onStore(f) {
+		f.commandtags = Scripts.clone(commandtags);
+		f.linetags = Scripts.clone(linetags);
+		f.lasttag = lasttag;
+	}
+
+	function onRestore(f) {
+		clear();
+		lasttag = f.lasttag;
+		linetags.push(f.linetags*) if f.linetags !== void;
+		commandtags.push(f.commandtags*) if f.commandtags !== void;
+		for (var i=0;i<linetags.count;i++) {
+			var tag = linetags[i];
+			dispnametag = tag if tag.tagnam == "dispname";
+		}
+		for (var i=0;i<commandtags.count;i++) {
+			var tag = commandtags[i];
+			startlinetag = tag if tag.tagname == "startline";
+		}
+	}
+
+	function clear() {
+		linetags.clear();
+		commandtags.clear();
+		dispnametag = void;
+		startlinetag = void;
+		lasttag = void;
+	}
+
+	/**
+	 * 行終了処理
+	 * @param tag 終了タグ名
+	 */
+	function endline(tag, owner) {
+		lasttag = tag;
+		if (dispnametag !== void) {
+			if (owner.language !== void) {
+				addTagParam(dispnametag, "language", owner.language);
+			}
+			if (owner.lineNowait) {
+				addTagParam(dispnametag, "nowait", true);
+			}
+		}
+		if (startlinetag !== void) {
+			addTagParam(startlinetag, "vflag", owner.lineVoice);
+			addTagParam(startlinetag, "name", owner.lineName);
+		}
+	}
+
+	/**
+	 * 出力処理
+	 */
+	function outputline(cd, owner) {
+		// 該当行の実行前に処理を挟みこむ
+		if (owner.lineVoice) {
+			if (dispnametag !== void) {
+				addTagParam(dispnametag, "nextvflag", owner.lineVoice);
+			}
+		}
+		var ret;
+		if (commandtags.count > 0) {
+			// 行展開前のコールバック
+			cd.enqueueTag(commandtags*);
+			ret = true;
+		}
+		if (linetags.count > 0) {
+			cd.enqueueTag(linetags*);
+			ret = true;
+		}
+		clear();
+		return ret;
+	}
+
+};
+
+class LineModeEx extends LineMode {
+
+	var linecd;
+	var prevLine;     // ひとつ前の行
+	var currentLine;  // 現在処理中の行
+	var ELMCOUNT = 5;
+	var ignoreCrToNext; // 次のコマンドまで改行をスルー
+	var language; // 言語情報
+
+	var showSame; // 同時表示指定
+
+	function LineModeEx(owner, conductor, parseForKag=true) {
+		linecd = new TagQueue();
+		prevLine = new LineModeLine();
+		currentLine = new LineModeLine();
+		super.LineMode(owner, conductor, parseForKag);
+		option_tags.linemode = mode_linemode incontextof this;
+	}
+
+	function onStore(f) {
+		super.onStore(f);
+		f.checkNextVoice = checkNextVoice;
+		f.prevLine = %[];
+		prevLine.onStore(f.prevLine);
+		f.currentLine = %[];
+		currentLine.onStore(f.currentLine);
+		if (language !== void) {
+			f.language = Scripts.clone(language);
+		}
+		f.ignoreCrToNext = ignoreCrToNext;
+		f.showSame = showSame;
+	}
+
+	function onRestore(f) {
+		super.onRestore(f);
+		checkNextVoice = f.checkNextVoice;
+		//これは戻さなくて良い
+		//prevLine.onRestore(f.prevLine) if f.prevLine !== void;
+		//currentLine.onRestore(f.currentLine) if f.currentLine !== void;
+		if (f.language !== void) {
+			language = Scripts.clone(f.language);
+		} else {
+			language = void;
+		}
+		ignoreCrToNext = f.ignoreCrToNext;
+		showSame = f.showSame;
+	}
+
+	function onScenarioLoaded() {
+		super.onScenarioLoaded();
+		owner.forEachFunctionHook("onTagExtract");
+	}
+
+	var checkNextVoice; // 次テキストのボイスを確認する
+	var lineVoice; // 現在の行のボイス情報 0x01 ボイスがある 0x02 名前がある
+	var lineName; // 現在の行の名前情報
+	var lineNowait; // 現在の行が nowait 指定かどうか
+	var delaytrans; // 遅延実行指定のbegintrans
+	var btlevel;    // begintrans の入れ子レベル
+	
+	function initLineMode() {
+		super.initLineMode();
+		lineVoice = 0;
+		lineName = "";
+		lineNowait = false;
+		linecd.clear();
+		prevLine.clear();
+		currentLine.clear();
+		delaytrans = false;
+		btlevel = 0;
+		language = void;
+		ignoreCrToNext = false;
+	}
+
+	function mode_linemode(elm) {
+		super.mode_linemode(elm);
+		if (elm.checknextvoice !== void) {
+			this.checkNextVoice = +elm.checknextvoice;
+		}
+	}
+	
+	function initOption() {
+		checkEnd();
+		checkPending();
+	}
+
+	// ----------------------------------------------------------------
+
+	/**
+	 * 結果をフラッシュする
+	 * @return 展開された
+	 */
+	function flushLine(tag, parse=false) {
+		delaytrans = false;
+		if (parse && textLength == 0) {
+			owner.errorCmd(@"${tag}:テキストが空の行が展開されています。font/styleなどテキストスタイル処理のタグはラインモードでは独立したタグではなく必ずテキストの冒頭に入れて下さい");
+		}
+		if (checkNextVoice) {
+			var ret = prevLine.outputline(linecd, this);
+			currentLine.endline(tag, this);
+			prevLine <-> currentLine;
+			lineVoice = 0;
+			lineName = "";
+			lineNowait = false;
+			textLength = 0;
+			language = void;
+			return ret || prevLine.hasData();
+		} else {
+			currentLine.endline(tag, this);
+			var ret = currentLine.outputline(linecd, this);
+			lineNowait = false;
+			textLength = 0;
+			language = void;
+			return ret;
+		}
+	}
+
+	var runLine;
+	var runCount;
+	
+
+	/**
+	 * タグの追加
+	 */
+	function addParseTag(name, elm) {
+		currentLine.addParseTag(name, elm, runLine, runCount);
+	}
+
+	function addCommandTag(name, elm) {
+		currentLine.addCommandTag(name, elm, runLine, runCount);
+	}
+	
+	function addCommand(tag) {
+		currentLine.addCommand(tag);
+	}
+
+	function entryTag(name, elm) {
+		flushLine();
+		addCommandTag(name, elm);
+	}
+
+	// ------------------------------------------------
+	// ボイスパース処理用
+	// ------------------------------------------------
+
+	// キャラ別ボイス定義
+	var characterVoiceInfo = %[];
+	var characterVoiceList = [];
+
+	var VOICE_INFO_PER = 100;
+	var VOICE_INFO_VL1 = 10;
+	var VOICE_INFO_VL2 = 44;
+
+	function getCharacterVoiceConfig(name) {
+		var info = characterVoiceInfo[name];
+		var config = info !== void ? info.config : "";
+		return config;
+	}
+
+	function getCharacterVoicePer(name) {
+		var info = characterVoiceInfo[name];
+		var per = info !== void ? info.per : VOICE_INFO_PER;
+		return per;
+	}
+
+	function getCharacterVoiceLevel(name) {
+		var info = characterVoiceInfo[name];
+		if (info !== void) {
+			return info.level;
+		} else {
+			return [VOICE_INFO_VL1, VOICE_INFO_VL2];
+		}
+	}
+	
+	/**
+	 * キャラ別ボイス定義情報の読み込み
+	 * キャラ名,ファイル名,コンフィグ名,ボリューム制御
+	 */
+	function loadCharacterVoiceInfo(filename="charvoice.csv") {
+		(Dictionary.clear incontextof characterVoiceInfo)();
+		characterVoiceList.clear();
+		if (Storages.isExistentStorage(filename)) {
+			var temp = [];
+			var sep = (Storages.extractStorageExt(filename).toLowerCase() == ".txt") ? "\t" : ",";
+			temp.load(filename);
+			var per = VOICE_INFO_PER;
+			var vl1 = VOICE_INFO_VL1;
+			var vl2 = VOICE_INFO_VL2;
+			for (var i = 0; i < temp.count; i++) {
+				var line = [];
+				line.split(sep, temp[i].trim());
+				var count = line.count;
+				if (count >= 2 && line[0].charAt(0) != '#') {
+					var name = line[0].toLowerCase();
+					if (name == "default") {
+						per    = +line[3] if count >= 4 && line[3] != "";
+						vl1    = +line[5] if count >= 6 && line[5] != "";
+						vl2    = +line[6] if count >= 7 && line[6] != "";
+					}
+					var info = %[name:name, file:line[1], vl1=vl1, vl2=vl2];
+					info.config = count >= 3 ? line[2]  : "";
+					info.per    = count >= 4 && line[3] != "" ? +line[3] : per;
+					info.alias  = count >= 5 ? line[4]  : "";
+					info.level  = [count >= 6 && line[5] != "" ? +line[5]  : vl1,
+								   count >= 7 && line[6] != "" ? +line[6]  : vl2];
+					characterVoiceInfo[name] = info;
+					characterVoiceList.push(info);
+				}
+			}
+		}
+	}
+
+	function getAliasName(name) {
+		var info = (name != "") ? characterVoiceInfo[((string)name).toLowerCase()] : void;
+		if (info !== void && info.alias != "") {
+			return (info.alias.charAt(0) == "&" ? Scripts.eval(info.alias.substr(1)) : info.alias);
+		}
+		return name;
+	}
+
+	function convertVoice(voice) {
+		voice = super.convertVoice(voice);
+		if (typeof voice == "Integer") {
+			var info = characterVoiceInfo[name];
+			if (info !== void && info.file != "") {
+				voice = info.file.sprintf(voiceBase !== void ? voiceBase : "", voice);
+			}
+		}
+		return voice;
+	}
+
+	function createDispname(elm) {
+		super.createDispname(elm);
+		if (showSame) {
+			elm.same = showSame;
+			showSame = false;
+			return false;
+		}
+		return true;
+	}
+	
+	function parseDispname() {
+		// 現在のボイス状態
+		if (checkNextVoice) {
+			lineVoice = (nextVoiceList.count > 0 ? 0x01 : 0x00) | (nameStr != "" ? 0x02 : 0x00);
+		}
+		lineName = nameStr;
+		super.parseDispname();
+		language = void;
+	}
+
+	// language タグの処理
+	// 名前情報を記録(テキストは msg タグ側で処理)
+	function parseLanguage(elm) {
+		var languageInfo = %[];
+		if (elm.name !== void) {
+			languageInfo.disp = elm.name;
+		}
+		if (language === void) {
+			language = [];
+		}
+		language[+elm.type] = languageInfo;
+		addParseTag("language", elm);
+		afterName = true;
+	}
+	
+	function parseL() {
+		lineNowait = noWaitTime !== void;
+		super.parseL();
+		flushLine("l", true);
+	}
+
+	function createP(elm) {
+		super.createP(elm);
+		if (showSame) {
+			elm.same = true;
+			return false;
+		}
+		return true;
+	}
+	
+	function parseP(elm) {
+		lineNowait = noWaitOnce !== void || noWaitTime !== void;
+		super.parseP(elm);
+		flushLine("p", true);
+	}
+
+	function parseR(elm) {
+		if (!ignoreCrToNext) {
+			super.parseR(elm);
+		}
+	}
+	
+	function checkL(elm) {
+		if (!currentLine.hasLine()) {
+			addCommand(elm);
+			flushLine("l");
+		} else {
+			addParseTag("l", elm);
+		}
+		return true;
+	}
+
+	/**
+	 * 終端チェック
+	 * @return なにかしらタグ展開された
+	 */
+	function checkEnd() {
+		var ret;
+		if (!emptyLine) {
+			parseR(%[eol:true]);
+			ret = true;
+		}
+		while (flushLine()) {
+			ret = true;
+		}
+		btlevel = 0;
+		delaytrans = false;
+		return ret;
+	}
+
+	/*
+	 * 積んであるタグがあるかどうかの確認
+	 * @return 処理されて新規につまれた
+	 */
+	function checkPending() {
+		// 積み上がったタグを再処理
+		if (linecd.hasData()) {
+			var elm;
+			while ((elm = linecd.getNextTag()) !== void) {
+				var ret = owner.forEachFunctionHook("onTagExtract", linecd, conductor, elm);
+				if (ret === void || !ret) {
+					conductor.enqueueTag(elm);
+				} else {
+					// 出力された結果を先に処理させるために抜ける
+					if (ret == 2) { 
+						//dm("----いったん処理ぬけ----");
+						break;
+					}
+				}
+			}
+			return true;
+		}
+	}
+
+	/**
+	 * ボイス指定の展開
+	 * @return 展開処理が行われた
+	 */
+	function checkVoiceParam(tagname, elm) {
+
+		var ret = super.checkVoiceParam(tagname, elm);
+		if (ret) {
+			return true;
+		}
+		
+		// playvoice 用の置換処理
+		if (tagname == "playvoice") {
+			if (elm.voice === void) {
+				getCurrentVoice(elm.name.toLowerCase(), elm);
+			}
+			entryTag(void, elm);
+			return true;
+		}
+
+		if (owner.forEachFunctionHook("onCheckVoice", tagname, elm, this) !== void) {
+			return true;
+		}
+		
+		var ret = false;
+		if (characterVoiceInfo[tagname] !== void) {
+			if (elm.voice !== void) {
+				if (elm.voice != "true") {
+					setCurrentVoice(tagname, elm.voice, elm);
+				}
+				removeTagParam(elm, "voice");
+				removeTagParam(elm, "replace");
+				removeTagParam(elm, "insert");
+				removeTagParam(elm, "noplayvoice");
+				removeTagParam(elm, "pan");
+			}
+			if (elm.nextvoice !== void) {
+				if (elm.nextvoice != "true") {
+					setCurrentVoice(tagname, elm.nextvoice, elm);
+				}
+				entryNextVoice(tagname);
+				removeTagParam(elm, "nextvoice");
+				removeTagParam(elm, "replace");
+				removeTagParam(elm, "insert");
+				removeTagParam(elm, "noplayvoice");
+				removeTagParam(elm, "pan");
+			}
+			if (elm.backvoice !== void) {
+				if (elm.backvoice != "true") {
+					setCurrentVoice(tagname, elm.backvoice, elm);
+				}
+				entryNextVoice(name, 1);
+				removeTagParam(elm, "backvoice");
+				removeTagParam(elm, "replace");
+				removeTagParam(elm, "insert");
+				removeTagParam(elm, "noplayvoice");
+				removeTagParam(elm, "pan");
+			}
+			var usepan;
+			if (elm.playvoice !== void) {
+				var e = %[name:tagname];
+				if (elm.playvoice != "") {
+					e.voice = elm.playvoice;
+				} else {
+					getCurrentVoice(tagname, e);
+				}
+				if (elm.pan !== void) {
+					usepan = true;
+					e.pan = +elm.pan;
+				}
+				e.delayrun = elm.delayrun if elm.delayrun !== void;
+				entryTag("playvoice", e);
+				ret = true;
+				removeTagParam(elm, "playvoice");
+			}
+			var useloop = false;
+			if (elm.bvoice !== void) {
+				if (elm.bvoice == "") {
+					entryTag("stopvoice", %[name:tagname, all:true]);
+					ret = true;
+				} else {
+					var loop = true;
+					if (elm.loop !== void) {
+						loop = +elm.loop;
+						useloop = true;
+					}
+					var pan = 0;
+					if (elm.pan !== void) {
+						pan = +elm.pan;
+						usepan = true;
+					}
+					var e = %[name:tagname, voice:elm.bvoice, type:1, loop:loop, pan:pan];
+					e.delayrun = elm.delayrun if elm.delayrun !== void;
+					entryTag("playvoice", e);
+					ret = true;
+				}
+				removeTagParam(elm, "bvoice");
+			}
+			if (elm.hvoice !== void) {
+				if (elm.hvoice == "") {
+					entryTag("stopvoice", %[name:tagname, all:true]);
+					ret = true;
+				} else {
+					var loop = true;
+					if (elm.loop !== void) {
+						loop = +elm.loop;
+						useloop = true;
+					}
+					var pan = 0;
+					if (elm.pan !== void) {
+						pan = +elm.pan;
+						usepan = true;
+					}
+					var e = %[name:tagname, voice:elm.hvoice, type:2, loop:loop, pan:pan];
+					e.delayrun = elm.delayrun if elm.delayrun !== void;
+					entryTag("playvoice", e);
+					ret = true;
+				}
+				removeTagParam(elm, "hvoice");
+			}
+			if (useloop) {
+				removeTagParam(elm, "loop");
+			}
+			if (usepan) {
+				removeTagParam(elm, "pan");
+			}
+			if (elm.waitvoice !== void) {
+				entryTag("waitvoice", %[name:tagname]);
+				ret = true;
+				removeTagParam(elm, "waitvoice");
+			}
+			if (elm.stopvoice !== void) {
+				entryTag("stopvoice", %[name:tagname]);
+				ret = true;
+				removeTagParam(elm, "stopvoice");
+			}
+			//dm(@"キャラ用タグ:${tagname}:${Scripts.getObjectCount(elm)}");
+			//runLine と runCount が入ったので範囲変更
+			var elmcount =   Scripts.getObjectCount(elm);
+			if ((elm.runLine === void && elmcount <= 2) || // tagname, taglist
+				(elm.runLine !== void && elmcount <= ELMCOUNT)) { // tagname, taglist, runLine, runLineStr, runCount コンバートモードでは runCountが無い
+				// もう要素が残ってないので展開したことにして抜ける
+				ret = true;
+			} else {
+				if (ret) {
+					// まだ指定が残っているなら残りもタグとして足す
+					entryTag(void, elm);
+				}
+			}
+		}
+		return ret;
+	}
+	
+	// 分岐可能性のあるタグ
+	var brTags = %[
+	s:true,
+	label:true,
+	autoindent:true,
+	init:true,
+	next:true,
+	exit:true,
+	endrecollection:true,
+	eval:true,
+	set:true,
+	select:true,
+	mselect:true,
+	seladd:true,
+	selhead:true,
+	mseladd:true,
+	// 特殊分岐
+	gotostart:true,
+	// シーン再生用特殊コマンド群
+	scenestart:true,
+    scenestarttext:true,
+    scenerestart:true,
+    sceneplay:true,
+    scenecheck:true,
+
+	// 保存前タグ?
+	"cancelskip", true,
+	"cancelautomode",true,
+		];
+	
+	function checkTagExtract(elm=void) {
+		// ラインモードタグの特殊展開
+		runLine  = elm !== void ? elm.runLine : void;
+		runCount = elm !== void ? elm.runCount : void;
+
+		// 蓄積されてる行タグを戻す
+		var result;
+		if (elm === void) {
+			result = checkEnd();
+		} else {
+			// 分岐前末尾処理
+			var tagname = elm.tagname;
+
+
+			if (brTags[tagname]) {
+				noErOnce = false;
+				ignoreCrToNext = false;
+				if (textLine) {
+					owner.errorCmd(@"${tagname}:テキスト行の途中に分岐処理や変数処理などラインモードと競合するタグがあります。空行をいれるなどして分離して下さい");
+				}
+				if (checkEnd()) {
+					linecd.enqueueTag(elm);
+					result = true;
+				} else {
+					result = false;
+				}
+				// コマンド行扱い
+				commandLine = true;
+			} else {
+				if (lineMode) {
+					if (tagname == "language") {
+						// 言語タグ
+						parseLanguage(elm);
+						ignoreCrToNext = true;
+						result = true;
+					} else if (tagname == "same") {
+						noErOnce = true;
+						showSame = true;
+						result = true;
+					} else {
+						if (tagname != "r") {
+							ignoreCrToNext = false;
+						}
+						result = super.checkTagExtract(elm);
+					}
+				} else {
+					result = super.checkTagExtract(elm);
+				}
+			}
+		}
+
+		if (!result) {
+			// linemode では展開されなかった
+			var ret = owner.forEachFunctionHook("onTagExtract", conductor, conductor, elm);
+			if ((ret === void || !ret)) {
+				// プラグインでも展開されなかった
+				if (checkEnd()) {
+					linecd.enqueueTag(elm);
+					result = true;
+				} else {
+					return false;
+				}
+			}
+		}
+		checkPending();
+		return true;
+	}
+	
+	function onLineModeTagExtract(elm) {
+		// ラインモード依存展開処理
+		return owner.forEachFunctionHook("onLineModeTagExtract", conductor, linecd, elm, this) !== void;
+	}
+
+	function checkCommand(tagname, elm) {
+
+		// 文中タグの移動
+		if (textLine) {
+			//owner.errorCmd(@"警告:テキスト途中のコマンド:${tagname} delayrun指定を差し込みます:w${textLength+1}");
+			var e = Scripts.clone(elm);
+			addTagParam(e, "delayrun", @"w${textLength+1}");
+			addCommand(e);
+			return true;
+		}
+		
+		// 次ボイス探査中または待ち系タグ以外なら一度記録
+		// XXX 要再検討
+		if (true || checkNextVoice || !waitTags[tagname]) {
+			addCommand(Scripts.clone(elm));
+			// XXXX 終端チェック。本来 env 側での展開後の同期状態を拾うべき
+			// だが、現在、env の状態ずれ防止のため行展開を先行でおこなってるので
+			// こういった処理で対応。env 側で参照するべき情報を別途保持するようにして
+			// 対応するように修正するのが妥当
+			if (tagname == "begintrans" || tagname == "begin") {
+				if (btlevel == 0) {
+					delaytrans = elm.delayrun !== void;
+				}
+				btlevel++;
+			} else if (tagname == "endtrans" || tagname == "end") {
+				// delayrun が入って無いトランジションだとそこで行分離
+				if (btlevel > 0) {
+					if (--btlevel == 0) {
+						if (!delaytrans && !elm.nosync) {
+							addCommandTag("startline");
+						}
+						delaytrans = false;
+					}
+				}
+			} else 	if (waitTags[tagname] || (btlevel == 0 && elm.sync)) {
+				// 待ちタグやsync指定があったら行分離
+				//dm("待ちタグあり");
+				addCommandTag("startline");
+			}
+			return true;
+		}
+	}
+}
+
+LineModeEx.waitTags = %[
+	wait:true,
+	waituntil:true,
+	waitclick:true,
+	wd:true,
+	wc:true,
+	wq:true,
+	wa:true,
+	wm:true,
+	wt:true,
+	wb:true,
+	wf:true,
+	wl:true,
+	wp:true,
+	ws:true,
+	wv:true,
+	waittrig:true,
+];
+

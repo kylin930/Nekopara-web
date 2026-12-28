@@ -1,0 +1,59 @@
+# ===========================================================================
+# NEKOPARA vol.1 Web — Git ignore rules
+# ===========================================================================
+
+# --- OS / Editor temporary files ---
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*~
+.idea/
+.vscode/
+
+# --- Dependencies, build output & logs ---
+node_modules/
+build/
+dist/
+*.log
+*.tmp
+*.bak
+
+# --- WorkBuddy workspace metadata ---
+.workbuddy/
+
+# --- Extracted original game assets (3.2 GB, user-supplied locally) ---
+/extract/
+
+# --- Third-party upstream clones ---
+/.krkrsdl2/
+/.krkrsdl2-real/
+/.freemote-sdk/
+/.psbfile/
+/.sabbat-web/
+/.probe/
+
+# --- Generated web asset packs & compiled WASM engine ---
+/web/assets/
+*.bin
+*.wasm
+
+# --- Large game binary assets (images, audio, fonts, PSB scenes, video) ---
+*.wmv
+*.psb
+*.png
+*.jpg
+*.jpeg
+*.bmp
+*.ogg
+*.ttf
+*.otf
+*.scn
+
+# --- Debug screenshots & console dumps ---
+/engine/shot*.png
+/engine/shot*-console.txt
+/engine/test-out.txt
+/engine/test-err.txt
+/engine/smoke/err.txt
+/engine/smoke/out.txt
