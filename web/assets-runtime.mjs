@@ -23,6 +23,40 @@ export function isBootScript(path) {
   return SCRIPT_EXTENSIONS.has(ext) && ext !== '.scn';
 }
 
+// 按分片把相邻/重叠的区间合并成少量 Range 请求；maxGap 控制允许跨越的最大空隙字节数。
+// 只合并索引文件的真实区间，不会把整个分片拉下来。
+export function coalesceRanges(files, { maxGap = 65536 } = {}) {
+  const byPack = new Map();
+  for (const f of files) {
+    if (f.size === 0) continue;
+    if (!byPack.has(f.pack)) byPack.set(f.pack, []);
+    byPack.get(f.pack).push(f);
+  }
+  const ranges = [];
+  for (const [pack, items] of byPack) {
+    items.sort((a, b) => a.offset - b.offset || a.size - b.size);
+    let start = items[0].offset;
+    let end = items[0].offset + items[0].size;
+    let members = [items[0]];
+    for (let i = 1; i < items.length; i++) {
+      const f = items[i];
+      const fEnd = f.offset + f.size;
+      if (f.offset - end <= maxGap) {
+        end = Math.max(end, fEnd);
+        members.push(f);
+      } else {
+        ranges.push({ pack, offset: start, size: end - start, files: members });
+        start = f.offset;
+        end = fEnd;
+        members = [f];
+      }
+    }
+    ranges.push({ pack, offset: start, size: end - start, files: members });
+  }
+  ranges.sort((a, b) => a.pack.localeCompare(b.pack) || a.offset - b.offset);
+  return ranges;
+}
+
 export function createAssetLoader({
   baseUrl,
   fetchImpl = globalThis.fetch,
@@ -35,6 +69,7 @@ export function createAssetLoader({
   const packSizes = new Map();
   const prefetched = new Map();
   const fullPackCache = new Map();
+  const inflightPacks = new Map();
   let index = null;
 
   const stats = {
@@ -43,10 +78,13 @@ export function createAssetLoader({
     packCount: 0,
     prefetchedFiles: 0,
     prefetchedBytes: 0,
+    prefetchRanges: 0,
     onDemandFiles: 0,
     onDemandBytes: 0,
     rangeRequests: 0,
     fullPackFallbacks: 0,
+    cacheHits: 0,
+    inflightDedups: 0,
   };
 
   async function loadIndex() {
@@ -86,30 +124,54 @@ export function createAssetLoader({
   }
 
   async function fetchRange(meta) {
-    const start = meta.offset;
-    const end = meta.offset + meta.size - 1;
-    const url = base + meta.pack;
-    const res = await fetchImpl(url, {
-      headers: meta.size > 0 ? { Range: `bytes=${start}-${end}` } : {},
-      cache: 'no-cache',
-    });
-    if (res.status === 206) {
-      stats.rangeRequests++;
-    } else if (res.status === 200) {
-      // 服务器不支持 Range：退化为整包下载并缓存，避免同一分片重复下载
-      stats.fullPackFallbacks++;
-      const buf = await res.arrayBuffer();
-      fullPackCache.set(meta.pack, buf);
-      return meta.size === 0 ? new Uint8Array(0) : slicePack(buf, meta, meta.pack);
-    } else {
-      throw new Error(`读取 ${meta.pack} HTTP ${res.status}`);
-    }
-    const buf = await res.arrayBuffer();
+    // 空文件无需任何网络请求
     if (meta.size === 0) return new Uint8Array(0);
-    if (buf.byteLength !== meta.size) {
-      throw new Error(`Range 响应长度不符: ${meta.path} (${buf.byteLength} != ${meta.size})`);
+    // 整包降级缓存优先：同分片后续文件全部复用，不再发起请求
+    const cached = fullPackCache.get(meta.pack);
+    if (cached) {
+      stats.cacheHits++;
+      return slicePack(cached, meta, meta.pack);
     }
-    return new Uint8Array(buf);
+    // 分片级进行中请求缓存：同一分片的并发请求共享一次网络下载。
+    // 若服务器支持 Range（206），该响应只属于发起请求，其余并发请求按各自区间继续。
+    const url = base + meta.pack;
+    let pending = inflightPacks.get(meta.pack);
+    const isLeader = !pending;
+    if (isLeader) {
+      const owner = meta;
+      pending = (async () => {
+        const res = await fetchImpl(url, {
+          headers: { Range: `bytes=${owner.offset}-${owner.offset + owner.size - 1}` },
+          cache: 'no-cache',
+        });
+        if (res.status === 206) {
+          stats.rangeRequests++;
+          const buf = await res.arrayBuffer();
+          if (buf.byteLength !== owner.size) {
+            throw new Error(`Range 响应长度不符: ${owner.path} (${buf.byteLength} != ${owner.size})`);
+          }
+          return { range: buf };
+        }
+        if (res.status === 200) {
+          // 服务器不支持 Range：退化为整包下载并缓存，供同分片后续请求复用
+          stats.fullPackFallbacks++;
+          const buf = await res.arrayBuffer();
+          fullPackCache.set(owner.pack, buf);
+          return { full: buf };
+        }
+        throw new Error(`读取 ${owner.pack} HTTP ${res.status}`);
+      })();
+      inflightPacks.set(meta.pack, pending);
+      pending.catch(() => {}).finally(() => {
+        if (inflightPacks.get(meta.pack) === pending) inflightPacks.delete(meta.pack);
+      });
+    } else {
+      stats.inflightDedups++;
+    }
+    const outcome = await pending;
+    if (outcome.full) return slicePack(outcome.full, meta, meta.pack);
+    if (isLeader) return new Uint8Array(outcome.range);
+    return fetchRange(meta);
   }
 
   // 同步 XHR 仅供 Emscripten 同步 FS 在 open() 时使用；只请求该文件的字节段。
@@ -138,26 +200,45 @@ export function createAssetLoader({
     return prefetched.get(key.toLowerCase()) || null;
   }
 
-  async function preloadBootFiles(onProgress) {
+  async function preloadBootFiles(onProgress, { maxGap = 65536 } = {}) {
     if (!index) throw new Error('请先调用 loadIndex()');
     const bootFiles = index.files.filter(f => isBootScript(f.path));
+    const ranges = coalesceRanges(bootFiles, { maxGap });
     let done = 0;
     let bytes = 0;
     let cursor = 0;
-    const workers = Array.from({ length: Math.min(concurrency, bootFiles.length) }, async () => {
-      while (cursor < bootFiles.length) {
-        const meta = bootFiles[cursor++];
-        const data = await fetchRange(meta);
-        prefetched.set(meta.path.toLowerCase(), data);
-        stats.prefetchedFiles++;
-        stats.prefetchedBytes += meta.size;
-        done++;
-        bytes += meta.size;
-        if (onProgress) onProgress({ done, total: bootFiles.length, bytes });
+    const total = bootFiles.length;
+    // 空文件直接就位，不占 Range 请求
+    for (const f of bootFiles) {
+      if (f.size !== 0) continue;
+      prefetched.set(f.path.toLowerCase(), new Uint8Array(0));
+      stats.prefetchedFiles++;
+      done++;
+      if (onProgress) onProgress({ done, total, bytes });
+    }
+    const workers = Array.from({ length: Math.min(concurrency, ranges.length) }, async () => {
+      while (cursor < ranges.length) {
+        const range = ranges[cursor++];
+        const buf = await fetchRange({
+          pack: range.pack,
+          offset: range.offset,
+          size: range.size,
+          path: range.files[0].path,
+        });
+        stats.prefetchRanges++;
+        for (const f of range.files) {
+          const rel = f.offset - range.offset;
+          prefetched.set(f.path.toLowerCase(), buf.subarray(rel, rel + f.size));
+          stats.prefetchedFiles++;
+          stats.prefetchedBytes += f.size;
+          done++;
+          bytes += f.size;
+          if (onProgress) onProgress({ done, total, bytes });
+        }
       }
     });
     await Promise.all(workers);
-    return { files: done, bytes };
+    return { files: done, bytes, ranges: ranges.length };
   }
 
   return {
@@ -269,15 +350,18 @@ export function installFirstFrameDetector(canvas, {
   timeoutMs = 45000,
   glProtos = [globalThis.WebGLRenderingContext, globalThis.WebGL2RenderingContext].filter(Boolean),
   raf = globalThis.requestAnimationFrame,
+  setTimeoutFn = globalThis.setTimeout,
+  clearTimeoutFn = globalThis.clearTimeout,
 } = {}) {
   const methods = ['drawArrays', 'drawElements', 'drawArraysInstanced', 'drawElementsInstanced'];
   const hooks = [];
   let frames = 0;
   let done = false;
+  let timedOut = false;
   let timer = null;
 
   const cleanup = () => {
-    if (timer) { clearTimeout(timer); timer = null; }
+    if (timer) { clearTimeoutFn(timer); timer = null; }
     for (const { proto, name, original, fn } of hooks) {
       if (proto[name] === fn) proto[name] = original;
     }
@@ -310,9 +394,10 @@ export function installFirstFrameDetector(canvas, {
   }
 
   if (timeoutMs > 0) {
-    timer = setTimeout(() => {
+    timer = setTimeoutFn(() => {
       if (!done) {
-        cleanup();
+        timedOut = true;
+        // 只更新提示，绝不移除 WebGL 绘制钩子：迟到的首帧仍必须能被检测到
         if (onTimeout) onTimeout();
       }
     }, timeoutMs);
@@ -321,6 +406,7 @@ export function installFirstFrameDetector(canvas, {
   return {
     get frameCount() { return frames; },
     get completed() { return done; },
+    get timedOut() { return timedOut; },
     dispose: cleanup,
   };
 }

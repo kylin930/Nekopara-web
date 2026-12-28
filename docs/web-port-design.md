@@ -213,7 +213,7 @@ emotewin_low/アズキ/dxlow_...私服a_test.psb    5.76 MB   ← 推荐
 参考项目 `resource-runtime.mjs` 通过重写 `FS.createNode` / `node_ops` 实现惰性资源解析。本项目的实际实现见 `web/assets-runtime.mjs`，采用**最小侵入的 MEMFS 惰性节点**方案：
 
 1. `build-web-assets.mjs` 将 `engine/gamedata` 打包为 `index.json` + 若干 `.bin` 分片（默认 16MiB），索引记录每个文件的 `pack` / `offset` / `size`。
-2. 启动阶段 `createAssetLoader.preloadBootFiles()` **只异步预取脚本与配置类文件**（`.tjs` / `.ks` / `.csv` / `.ini` / `.txt` 等，约 7MiB，占总量约 2.4%），通过 HTTP Range 并发拉取，避免一次性下载全部 21 个分片（约 295MiB）。
+2. 启动阶段 `createAssetLoader.preloadBootFiles()` **只异步预取脚本与配置类文件**（`.tjs` / `.ks` / `.csv` / `.ini` / `.txt` 等，共 307 个文件约 6.36MiB，占总量约 2.3%）。`coalesceRanges()` 按分片把相邻/重叠区间合并（默认允许跨越 ≤64KiB 空隙），将 307 次细碎 Range 请求压缩到 **40 次**（约 6.68MiB，2.37%），绝不退回整包下载；0 字节文件直接就位不发请求。`fetchRange()` 请求前先查整包降级缓存，并维护分片级进行中请求缓存，避免并发重复下载同一分片。
 3. `mountLazyAssets()` 在 `/libsdl/krkrsdl2` 下用 `FS.createDataFile` 建立完整的 MEMFS 占位节点与目录树，再替换索引文件节点的 `node_ops.getattr`（返回真实文件大小）和 `stream_ops.open/read`：
    - 已预取的启动脚本直接命中节点缓存；
    - 未预取的图片、音频、字体、PSB 场景等，在引擎首次 `open()` 时通过**同步 XMLHttpRequest + `Range: bytes=offset-(offset+size-1)`** 只取该文件的字节段并缓存到节点上，后续读取零网络请求。
@@ -226,7 +226,7 @@ emotewin_low/アズキ/dxlow_...私服a_test.psb    5.76 MB   ← 推荐
 
 **测试**：`npm test`（或 `node --test tests/*.test.mjs`）覆盖索引校验、分片打包一致性、HTTP Range/路径安全、按需加载与首帧检测；`node engine/browser-test.mjs` 可在本地 Chrome 下做真实启动观测。
 
-**启动界面生命周期**：`installFirstFrameDetector()` 挂钩 WebGL 的 `drawArrays` / `drawElements` 等绘制调用，确认目标 canvas 真正渲染（双 `requestAnimationFrame` 后）才隐藏 `#boot`；不再使用固定 1.5s 定时器。启动失败时 `showError()` 会重新显示遮罩并阻止隐藏，45s 无绘制时给出等待提示而非假装启动成功。
+**启动界面生命周期**：`installFirstFrameDetector()` 挂钩 WebGL 的 `drawArrays` / `drawElements` 等绘制调用，确认目标 canvas 真正渲染（双 `requestAnimationFrame` 后）才隐藏 `#boot`；不再使用固定 1.5s 定时器。启动失败时 `showError()` 会重新显示遮罩并阻止隐藏；45s 无绘制时只更新等待提示，**不移除 WebGL 绘制钩子**，因此迟到的首帧仍能被检测并正常隐藏遮罩。
 
 ### 3.4 场景层：PSB 解析（已实测验证）
 

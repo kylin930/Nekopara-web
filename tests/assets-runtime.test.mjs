@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  coalesceRanges,
   createAssetLoader,
   mountLazyAssets,
   installFirstFrameDetector,
@@ -39,10 +40,13 @@ function packContents(index) {
   return packs;
 }
 
-function makeFetch(index, packs, forceRange = false) {
+// 模拟真实静态服务器：带 Range 且 allowRange 时返回 206，否则返回 200 整包。
+// 无 Range 头的请求一律返回 200（包括空文件场景）。
+function makeFetch(index, packs, { allowRange = true, delayMs = 0 } = {}) {
   const requests = [];
   const fetchImpl = async (url, opts = {}) => {
     requests.push({ url, range: opts.headers?.Range || null });
+    if (delayMs > 0) await new Promise(r => setTimeout(r, delayMs));
     const name = url.split('/').pop();
     if (name === 'index.json') {
       return { ok: true, status: 200, json: async () => index };
@@ -50,11 +54,7 @@ function makeFetch(index, packs, forceRange = false) {
     const buf = packs.get(name);
     if (!buf) return { ok: false, status: 404 };
     const range = opts.headers?.Range;
-    if (!range && forceRange) {
-      // 0 字节文件无需 Range；模拟支持 Range 的服务器直接返回空 206
-      return { ok: true, status: 206, arrayBuffer: async () => new ArrayBuffer(0) };
-    }
-    if (range) {
+    if (range && allowRange) {
       const m = /^bytes=(\d+)-(\d+)$/.exec(range);
       if (!m) return { ok: false, status: 416 };
       const start = Number(m[1]), end = Number(m[2]);
@@ -177,7 +177,7 @@ test('loadIndex 校验索引结构并拒绝越界条目', async () => {
 test('预取仅加载启动脚本，媒体文件在 open 时按需 Range 读取', async () => {
   const index = makeIndex();
   const packs = packContents(index);
-  const { fetchImpl, requests } = makeFetch(index, packs, true);
+  const { fetchImpl, requests } = makeFetch(index, packs);
   const syncCalls = [];
   const loader = createAssetLoader({
     baseUrl: 'http://127.0.0.1:8765/assets/',
@@ -191,11 +191,18 @@ test('预取仅加载启动脚本，媒体文件在 open 时按需 Range 读取'
   await loader.loadIndex();
   const pre = await loader.preloadBootFiles();
   assert.equal(pre.files, 3); // startup.tjs, system/Initialize.tjs, empty.txt
+  assert.equal(pre.ranges, 1); // 同分片相邻脚本合并为 1 次 Range
+  assert.equal(loader.stats.prefetchRanges, 1);
   assert.equal(loader.stats.prefetchedBytes, 22);
-  assert.equal(loader.stats.rangeRequests, 3);
+  assert.equal(loader.stats.rangeRequests, 1);
   assert.equal(loader.stats.fullPackFallbacks, 0);
   assert.ok(loader.stats.prefetchedBytes < loader.stats.totalBytes);
-  assert.ok(requests.every(r => r.range === null || /^bytes=\d+-\d+$/.test(r.range)));
+  assert.ok(requests.every(r => r.url.endsWith('index.json') || /^bytes=\d+-\d+$/.test(r.range)));
+  assert.deepEqual(Array.from(loader.getPrefetched('startup.tjs')),
+    Array.from(packs.get('pack-000.bin').slice(0, 10)));
+  assert.deepEqual(Array.from(loader.getPrefetched('system/Initialize.tjs')),
+    Array.from(packs.get('pack-000.bin').slice(10, 22)));
+  assert.equal(loader.getPrefetched('empty.txt').length, 0);
 
   const FS = createMockFS();
   const { mounted, failures } = mountLazyAssets(FS, loader, { root: '/libsdl/krkrsdl2' });
@@ -223,24 +230,123 @@ test('预取仅加载启动脚本，媒体文件在 open 时按需 Range 读取'
   assert.equal(syncCalls[1].size, 6);
 });
 
-test('HTTP 200 无 Range 支持时退化为整包下载并正确切片', async () => {
+test('HTTP 200 无 Range 支持时退化为整包下载，后续文件复用缓存', async () => {
   const index = makeIndex();
   const packs = packContents(index);
-  const fetchImpl = async (url) => {
-    const name = url.split('/').pop();
-    if (name === 'index.json') return { ok: true, status: 200, json: async () => index };
-    return {
-      ok: true,
-      status: 200,
-      arrayBuffer: async () => packs.get(name).slice().buffer,
-    };
-  };
+  const { fetchImpl, requests } = makeFetch(index, packs, { allowRange: false });
   const loader = createAssetLoader({ baseUrl: 'http://x/assets/', fetchImpl });
   await loader.loadIndex();
   const data = await loader.fetchRange(loader.fileMap.get('system/initialize.tjs'));
   assert.equal(data.length, 12);
   assert.deepEqual(Array.from(data), Array.from(packs.get('pack-000.bin').slice(10, 22)));
   assert.equal(loader.stats.fullPackFallbacks, 1);
+  assert.equal(requests.filter(r => !r.url.endsWith('index.json')).length, 1, '首次请求只针对该分片');
+
+  const next = await loader.fetchRange(loader.fileMap.get('startup.tjs'));
+  assert.deepEqual(Array.from(next), Array.from(packs.get('pack-000.bin').slice(0, 10)));
+  assert.equal(loader.stats.fullPackFallbacks, 1);
+  assert.equal(loader.stats.cacheHits, 1);
+  assert.equal(requests.filter(r => !r.url.endsWith('index.json')).length, 1,
+    '同一分片后续文件直接命中缓存，不重复下载');
+});
+
+test('空文件直接返回空 Uint8Array 且不发起任何网络请求', async () => {
+  const index = makeIndex();
+  const packs = packContents(index);
+  const { fetchImpl, requests } = makeFetch(index, packs); // 无 Range 头时按真实服务器返回 200
+  const loader = createAssetLoader({ baseUrl: 'http://x/assets/', fetchImpl });
+  await loader.loadIndex();
+  const before = requests.length;
+  const data = await loader.fetchRange(loader.fileMap.get('empty.txt'));
+  assert.ok(data instanceof Uint8Array);
+  assert.equal(data.length, 0);
+  assert.equal(requests.length, before, 'size=0 不应触发任何网络请求');
+  assert.equal(loader.stats.rangeRequests, 0);
+  assert.equal(loader.stats.fullPackFallbacks, 0);
+});
+
+test('多个启动文件共用同一分片且服务器不支持 Range 时只下载一次整包', async () => {
+  const index = makeIndex();
+  const packs = packContents(index);
+  const { fetchImpl, requests } = makeFetch(index, packs, { allowRange: false });
+  const loader = createAssetLoader({ baseUrl: 'http://x/assets/', fetchImpl });
+  await loader.loadIndex();
+  const pre = await loader.preloadBootFiles();
+  assert.equal(pre.files, 3);
+  assert.equal(pre.ranges, 1, '仅 pack-000.bin 有非空启动文件');
+  assert.equal(requests.filter(r => !r.url.endsWith('index.json')).length, 1);
+  assert.equal(loader.stats.fullPackFallbacks, 1);
+  assert.deepEqual(Array.from(loader.getPrefetched('startup.tjs')),
+    Array.from(packs.get('pack-000.bin').slice(0, 10)));
+  assert.deepEqual(Array.from(loader.getPrefetched('system/Initialize.tjs')),
+    Array.from(packs.get('pack-000.bin').slice(10, 22)));
+  assert.equal(loader.getPrefetched('empty.txt').length, 0);
+});
+
+test('同步并发 fetchRange 对同一分片去重，仅下载一次整包', async () => {
+  const index = makeIndex();
+  const packs = packContents(index);
+  const { fetchImpl, requests } = makeFetch(index, packs, { allowRange: false, delayMs: 10 });
+  const loader = createAssetLoader({ baseUrl: 'http://x/assets/', fetchImpl });
+  await loader.loadIndex();
+  const metas = [
+    loader.fileMap.get('startup.tjs'),
+    loader.fileMap.get('system/initialize.tjs'),
+    loader.fileMap.get('image/title.png'),
+    loader.fileMap.get('sound/bgm.ogg'),
+  ];
+  const results = await Promise.all(metas.map(m => loader.fetchRange(m)));
+  assert.equal(requests.length, 3, 'index.json + 两个分片各一次整包请求');
+  assert.equal(requests.filter(r => !r.url.endsWith('index.json')).length, 2);
+  assert.equal(loader.stats.fullPackFallbacks, 2);
+  assert.ok(loader.stats.inflightDedups >= 2, '并发调用命中分片级进行中缓存');
+  for (let i = 0; i < metas.length; i++) {
+    const m = metas[i];
+    assert.deepEqual(Array.from(results[i]),
+      Array.from(packs.get(m.pack).slice(m.offset, m.offset + m.size)));
+  }
+});
+
+test('并发 Range 请求不会错误复用其他文件的 206 片段', async () => {
+  const index = makeIndex();
+  const packs = packContents(index);
+  const { fetchImpl, requests } = makeFetch(index, packs, { delayMs: 10 });
+  const loader = createAssetLoader({ baseUrl: 'http://x/assets/', fetchImpl });
+  await loader.loadIndex();
+  const metas = [loader.fileMap.get('image/title.png'), loader.fileMap.get('sound/bgm.ogg')];
+  const results = await Promise.all(metas.map(m => loader.fetchRange(m)));
+  for (let i = 0; i < metas.length; i++) {
+    const m = metas[i];
+    assert.deepEqual(Array.from(results[i]),
+      Array.from(packs.get(m.pack).slice(m.offset, m.offset + m.size)));
+  }
+  assert.equal(requests.filter(r => r.range).length, 2, '不同区间各自请求 Range');
+  assert.equal(loader.stats.rangeRequests, 2);
+  assert.equal(loader.stats.fullPackFallbacks, 0);
+});
+
+test('coalesceRanges 与 preloadBootFiles 合并相邻区间，避免 307 次细碎 Range', () => {
+  const index = makeIndex();
+  const extraFiles = [];
+  for (let i = 0; i < 20; i++) {
+    extraFiles.push({
+      path: `script/${i}.tjs`, pack: 'pack-002.bin',
+      offset: i * 100, size: 40,
+    });
+  }
+  const ranges = coalesceRanges(extraFiles, { maxGap: 65536 });
+  assert.equal(ranges.length, 1);
+  assert.equal(ranges[0].offset, 0);
+  assert.equal(ranges[0].size, 19 * 100 + 40);
+  assert.equal(ranges[0].files.length, 20);
+
+  // 超过 maxGap 的区间必须拆开，且绝不会扩展为整包
+  const far = [
+    { path: 'a.tjs', pack: 'p.bin', offset: 0, size: 10 },
+    { path: 'b.tjs', pack: 'p.bin', offset: 200000, size: 10 },
+  ];
+  assert.equal(coalesceRanges(far, { maxGap: 65536 }).length, 2);
+  assert.equal(coalesceRanges(far, { maxGap: 0 }).length, 2);
 });
 
 test('首帧检测器只响应目标 canvas 的绘制，并能清理挂钩', () => {
@@ -262,6 +368,48 @@ test('首帧检测器只响应目标 canvas 的绘制，并能清理挂钩', () 
   assert.equal(detector.frameCount, 1);
   detector.dispose();
   assert.equal(fakeProto.drawArrays.toString().includes('markFrame'), false);
+});
+
+test('首帧超过 45 秒才出现：超时仅更新提示，迟到的首帧仍被检测', () => {
+  const fakeProto = { drawElements() {}, drawArrays() {} };
+  const targetCanvas = {};
+  let timeouts = 0;
+  let firstFrames = 0;
+  let timerCb = null;
+  let scheduledMs = 0;
+  let cleared = 0;
+
+  const detector = installFirstFrameDetector(targetCanvas, {
+    glProtos: [{ prototype: fakeProto }],
+    raf: (fn) => fn(),
+    timeoutMs: 45000,
+    onTimeout: () => { timeouts++; },
+    onFirstFrame: () => { firstFrames++; },
+    setTimeoutFn: (cb, ms) => { timerCb = cb; scheduledMs = ms; return 1; },
+    clearTimeoutFn: () => { cleared++; timerCb = null; },
+  });
+
+  assert.equal(scheduledMs, 45000);
+  // 模拟 45 秒到时仍无绘制
+  timerCb();
+  assert.equal(timeouts, 1);
+  assert.equal(detector.timedOut, true);
+  assert.equal(detector.completed, false);
+  assert.equal(fakeProto.drawArrays.toString().includes('markFrame'), true,
+    '超时不能移除 WebGL 绘制钩子');
+
+  // 超时后其他 canvas 的绘制仍应被忽略
+  fakeProto.drawElements.call({ canvas: {} });
+  assert.equal(firstFrames, 0);
+
+  // 迟到的首帧出现
+  fakeProto.drawArrays.call({ canvas: targetCanvas });
+  assert.equal(firstFrames, 1);
+  assert.equal(detector.completed, true);
+  assert.equal(detector.frameCount, 1);
+  assert.equal(cleared, 1, '首帧时定时器被清理');
+  assert.equal(fakeProto.drawArrays.toString().includes('markFrame'), false,
+    '首帧检测到后正常清理钩子');
 });
 
 test('syncXhrRange 使用 x-user-defined 编码并正确处理 206/200 响应', () => {
@@ -308,11 +456,7 @@ test('syncXhrRange 使用 x-user-defined 编码并正确处理 206/200 响应', 
 test('整包降级缓存被同分片后续按需读取复用', async () => {
   const index = makeIndex();
   const packs = packContents(index);
-  const fetchImpl = async (url) => {
-    const name = url.split('/').pop();
-    if (name === 'index.json') return { ok: true, status: 200, json: async () => index };
-    return { ok: true, status: 200, arrayBuffer: async () => packs.get(name).slice().buffer };
-  };
+  const { fetchImpl } = makeFetch(index, packs, { allowRange: false });
   const syncCalls = [];
   const loader = createAssetLoader({
     baseUrl: 'http://x/assets/', fetchImpl,
@@ -320,10 +464,16 @@ test('整包降级缓存被同分片后续按需读取复用', async () => {
   });
   await loader.loadIndex();
   await loader.preloadBootFiles();
+  // 对 pack-001.bin 的一次按需读取触发 200 整包降级并缓存
+  const primed = await loader.fetchRange(loader.fileMap.get('image/title.png'));
+  assert.equal(primed.length, 8);
+  assert.equal(loader.stats.fullPackFallbacks, 2, 'pack-000 与 pack-001 各发生一次整包降级');
   const FS = createMockFS();
   mountLazyAssets(FS, loader);
   const img = FS.readFile('/libsdl/krkrsdl2/image/title.png');
   assert.equal(img.length, 8);
+  const bgm = FS.readFile('/libsdl/krkrsdl2/sound/bgm.ogg');
+  assert.equal(bgm.length, 6);
   assert.equal(syncCalls.length, 0, '同分片整包已缓存，无需再次同步请求');
-  assert.ok(loader.stats.onDemandBytes >= 8);
+  assert.ok(loader.stats.onDemandBytes >= 14);
 });
