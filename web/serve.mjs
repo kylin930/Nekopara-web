@@ -111,6 +111,6 @@ http.createServer((req, res) => {
       fs.createReadStream(realFile).pipe(res);
     }
   });
-}).listen(port, '127.0.0.1', () => {{
+}).listen(port, '127.0.0.1', () => {
   console.log(`serving ${root} at http://127.0.0.1:${port}`);
 });
