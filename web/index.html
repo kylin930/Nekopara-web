@@ -173,7 +173,12 @@ import { createAssetLoader, mountLazyAssets, installFirstFrameDetector } from '.
         preRun: [],
         postRun: () => log('postRun 回调执行'),
         onRuntimeInitialized() { log('引擎已初始化'); },
-        onAbort: (m) => { log('ABORT: ' + m); showError('引擎中断: ' + m); },
+        onAbort: (m) => {
+          log('ABORT: ' + m);
+          // 引擎异步 abort 时不会走到 try/catch，主动清理首帧检测器的 WebGL 钩子与定时器
+          if (frameDetector) frameDetector.dispose();
+          showError('引擎中断: ' + m);
+        },
       };
       window.Module = mod;
 

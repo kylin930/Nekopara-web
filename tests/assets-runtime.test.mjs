@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
   coalesceRanges,
   createAssetLoader,
@@ -366,8 +367,11 @@ test('首帧检测器只响应目标 canvas 的绘制，并能清理挂钩', () 
   assert.equal(firstFrames, 1);
   assert.equal(detector.completed, true);
   assert.equal(detector.frameCount, 1);
-  detector.dispose();
+  assert.equal(detector.disposed, true, '首帧命中时内部已清理');
+  detector.dispose(); // 重复调用必须安全
   assert.equal(fakeProto.drawArrays.toString().includes('markFrame'), false);
+  fakeProto.drawElements.call({ canvas: targetCanvas });
+  assert.equal(firstFrames, 1, '重复 dispose 后仍不触发重复回调');
 });
 
 test('首帧超过 45 秒才出现：超时仅更新提示，迟到的首帧仍被检测', () => {
@@ -410,6 +414,53 @@ test('首帧超过 45 秒才出现：超时仅更新提示，迟到的首帧仍�
   assert.equal(cleared, 1, '首帧时定时器被清理');
   assert.equal(fakeProto.drawArrays.toString().includes('markFrame'), false,
     '首帧检测到后正常清理钩子');
+  assert.equal(detector.disposed, true);
+});
+
+test('引擎 abort 后 dispose 清理钩子与定时器，迟到 draw 不触发首帧成功回调', () => {
+  const fakeProto = { drawElements() {}, drawArrays() {} };
+  const targetCanvas = {};
+  let firstFrames = 0;
+  let timeouts = 0;
+  let timerCb = null;
+  let clearCalls = 0;
+
+  const detector = installFirstFrameDetector(targetCanvas, {
+    glProtos: [{ prototype: fakeProto }],
+    raf: (fn) => fn(),
+    timeoutMs: 45000,
+    onTimeout: () => { timeouts++; },
+    onFirstFrame: () => { firstFrames++; },
+    setTimeoutFn: (cb) => { timerCb = cb; return 1; },
+    clearTimeoutFn: () => { clearCalls++; timerCb = null; },
+  });
+  assert.equal(detector.disposed, false);
+  assert.equal(typeof timerCb, 'function');
+  assert.equal(fakeProto.drawArrays.toString().includes('markFrame'), true);
+
+  // 模拟 web/index.html 的 onAbort：主动调用 dispose（可重复调用）
+  detector.dispose();
+  detector.dispose();
+  assert.equal(detector.disposed, true);
+  assert.equal(clearCalls, 1, '定时器仅清理一次');
+  assert.equal(timerCb, null);
+  assert.equal(fakeProto.drawArrays.toString().includes('markFrame'), false,
+    'WebGL 绘制钩子已移除');
+  assert.equal(fakeProto.drawElements.toString().includes('markFrame'), false);
+
+  // abort 后即使引擎仍发起迟到的 draw 调用，也不能触发首帧成功回调
+  fakeProto.drawElements.call({ canvas: targetCanvas });
+  fakeProto.drawArrays.call({ canvas: targetCanvas });
+  assert.equal(firstFrames, 0);
+  assert.equal(detector.completed, false);
+  assert.equal(detector.frameCount, 0);
+});
+
+test('web/index.html 的 onAbort 主动清理首帧检测器', () => {
+  const html = readFileSync(new URL('../web/index.html', import.meta.url), 'utf8');
+  const match = /onAbort:\s*\(([^)]*)\)\s*=>\s*\{([\s\S]*?)\n\s*\}/.exec(html);
+  assert.ok(match, '应能定位 onAbort 处理函数');
+  assert.match(match[2], /frameDetector\.dispose\(\)/, 'onAbort 必须调用 frameDetector.dispose()');
 });
 
 test('syncXhrRange 使用 x-user-defined 编码并正确处理 206/200 响应', () => {

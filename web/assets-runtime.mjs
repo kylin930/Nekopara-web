@@ -358,9 +358,13 @@ export function installFirstFrameDetector(canvas, {
   let frames = 0;
   let done = false;
   let timedOut = false;
+  let disposed = false;
   let timer = null;
 
+  // 幂等：可重复调用（abort 与 catch 可能同时触发），首帧命中后也会调用
   const cleanup = () => {
+    if (disposed) return;
+    disposed = true;
     if (timer) { clearTimeoutFn(timer); timer = null; }
     for (const { proto, name, original, fn } of hooks) {
       if (proto[name] === fn) proto[name] = original;
@@ -407,6 +411,7 @@ export function installFirstFrameDetector(canvas, {
     get frameCount() { return frames; },
     get completed() { return done; },
     get timedOut() { return timedOut; },
+    get disposed() { return disposed; },
     dispose: cleanup,
   };
 }
