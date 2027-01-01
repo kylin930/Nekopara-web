@@ -1,20 +1,254 @@
-// polyfill/kagparser.tjs
-//
-// Web 移植用：KAGParserEx.dll 的等价实现。
-// 原版 DLL 提供 KAGParser.store / KAGParser.restore 两个方法，
-// 用于在调试器里保存与恢复执行现场。
-// Web 版不提供调试器，因此这两个操作退化为无副作用的桩。
-//
-// 注意：conductor.tjs 在启动时会读取 global.KAGParser，
-// 所以这个文件必须在引擎初始化之前加载。
+// 未编入 KAGParser 插件时，为 KAG EX 启动脚本提供可继承的解析器。
+// 只处理文本 KS。标签的实际行为由原有 Conductor / KAGWindow 处理。
+if (typeof global.KAGParser == "undefined") {
+	class KAGParser {
+		var curStorage = "", curLabel = "", curLine = 0, curLineStr = "";
+		var debugLevel = 0, processSpecialTags = true, ignoreCR = false;
+		var macros = %[], macroParams = %[], calls = [], branches = [];
+		var tokens = [], cursor = 0, expansions = [];
+		property callStackDepth { getter() { return calls.count; } }
 
-var _kagParserStore = function() {
-	return %[];
-};
-var _kagParserRestore = function(arg) {
-	return void;
-};
+		function KAGParser() {}
+		function finalize() {}
+		var parserInterrupted = false;
+		function resetInterrupt() { parserInterrupted = false; }
+		function interrupt() { parserInterrupted = true; }
+		function clearCallStack() { calls.clear(); }
+		function clear() {
+			resetPosition();
+			curStorage = "";
+			tokens = [];
+			clearCallStack();
+		}
+		function resetPosition() {
+			curLabel = curLineStr = "";
+			cursor = curLine = 0;
+			branches = [];
+			expansions = [];
+			macroParams = %[];
+		}
 
-global.KAGParser = %[];
-global.KAGParser.store = _kagParserStore;
-global.KAGParser.restore = _kagParserRestore;
+		// 先切分行命令和方括号标签。宏定义中的表达式必须等到调用时再求值。
+		function tokenize(lines) {
+			var list = [];
+			for (var i = 0; i < lines.count; i++) {
+				var line = lines[i], n = line.length, p = 0;
+				while (p < n && line[p] == "\t") p++;
+				if (p >= n || line[p] == ";") continue;
+				if (line[p] == "@" || line[p] == "*") {
+					list.add(%[line:i, source:line, text:line.substr(p)]);
+					continue;
+				}
+				while (p < n) {
+					var start = p++;
+					if (line[start] == "[") {
+						var quote = "";
+						while (p < n) {
+							var ch = line[p++];
+							if (ch == "`") p++;
+							else if (quote != "") { if (ch == quote) quote = ""; }
+							else if (ch == "'" || ch == '"') quote = ch;
+							else if (ch == "]") break;
+						}
+					}
+					list.add(%[line:i, source:line, text:line.substr(start,p-start)]);
+				}
+			}
+			return list;
+		}
+
+		function loadScenario(storage) {
+			var data = onScenarioLoad(storage);
+			var lines = [];
+			if (typeof data == "String") lines.split("\n", data);
+			else lines.load(storage);
+			resetPosition();
+			curStorage = storage;
+			tokens = tokenize(lines);
+			onScenarioLoaded(storage);
+		}
+		function goToLabel(label) {
+			if (label == "") return;
+			for (var i = 0; i < tokens.count; i++) {
+				var text = tokens[i].text;
+				if (text[0] == "*" && text.split("|")[0] == label) {
+					resetPosition();
+					cursor = i;
+					return;
+				}
+			}
+			throw new Exception(curStorage + " 找不到标签 " + label);
+		}
+
+		function position() {
+			return %[storageName:curStorage, label:curLabel, line:curLine, source:curLineStr,
+				tokens:tokens, cursor:cursor, branches:branches, expansions:expansions, params:macroParams];
+		}
+		function resume(pos) {
+			curStorage = pos.storageName;
+			curLabel = pos.label;
+			curLine = pos.line;
+			curLineStr = pos.source;
+			tokens = pos.tokens;
+			cursor = pos.cursor;
+			branches = pos.branches;
+			expansions = pos.expansions;
+			macroParams = pos.params;
+		}
+		function callLabel(label) {
+			calls.add(position());
+			goToLabel(label);
+		}
+		function store() {
+			var state = position();
+			state.calls = calls;
+			state.macros = macros;
+			return Scripts.clone(state);
+		}
+		function restore(state) {
+			var copy = Scripts.clone(state);
+			resume(copy);
+			calls = copy.calls;
+			if (copy.macros !== void) macros = copy.macros;
+		}
+		function assign(src) { restore(src.store()); }
+
+		function readTag(text) {
+			var n = text.length - (text[0] == "["), p = 1;
+			var elm = %[taglist:[]];
+			while (p < n) {
+				while (p < n && (text[p] == " " || text[p] == "\t")) p++;
+				if (p >= n) break;
+				var start = p;
+				while (p < n && text[p] != " " && text[p] != "\t" && text[p] != "=") p++;
+				var key = text.substr(start,p-start).toLowerCase();
+				if (key == "") throw new Exception("无效标签 " + text);
+				if (elm.tagname === void) {
+					elm.tagname = key;
+					elm.taglist.add("tagname");
+					continue;
+				}
+				var value = "1";
+				if (p < n && text[p] == "=") {
+					p++;
+					var quote = "";
+					if (text[p] == '"' || text[p] == "'") quote = text[p++];
+					value = "";
+					while (p < n) {
+						var ch = text[p++];
+						if (quote != "" ? ch == quote : (ch == " " || ch == "\t")) break;
+						if (ch == "`" && p < n) ch = text[p++];
+						value += ch;
+					}
+				}
+				elm[key] = value;
+				elm.taglist.add(key);
+			}
+			return elm;
+		}
+		function expand(elm) {
+			for (var i = 1; i < elm.taglist.count; i++) {
+				var key = elm.taglist[i], value = elm[key];
+				if (key == "*") {
+					var keys = Scripts.getObjectKeys(macroParams);
+					for (var j = 0; j < keys.count; j++) {
+						var k = keys[j];
+						if (elm[k] === void) elm[k] = macroParams[k];
+					}
+					delete elm["*"];
+				} else if (value[0] == "%") {
+					var parts = value.substr(1).split("|");
+					elm[key] = macroParams[parts[0]] === void ? parts[1] : macroParams[parts[0]];
+				} else if (value[0] == "&") elm[key] = Scripts.eval(value.substr(1));
+			}
+		}
+		function getNextTag() {
+			if (parserInterrupted) return %[tagname:"interrupt"];
+			while (true) {
+				if (cursor >= tokens.count) {
+					if (!expansions.count) return void;
+					var prev = expansions.pop();
+					tokens = prev.tokens;
+					cursor = prev.cursor;
+					macroParams = prev.params;
+					continue;
+				}
+				var token = tokens[cursor++], text = token.text;
+				curLine = token.line;
+				curLineStr = token.source;
+				var active = !branches.count || branches[branches.count-1].active;
+				if (text[0] == "*") {
+					if (active) {
+						var label = text.split("|");
+						curLabel = label[0];
+						onLabel(curLabel, label[1]);
+					}
+					continue;
+				}
+				if (text[0] != "[" && text[0] != "@") {
+					if (active) return %[tagname:"ch", text:text];
+					continue;
+				}
+				var elm = readTag(text), name = elm.tagname;
+				if (!processSpecialTags) return elm;
+				global.mp = macroParams;
+				if (name == "if" || name == "ignore") {
+					var pass = active && (!!Scripts.eval(elm.exp) != (name == "ignore"));
+					branches.add(%[parent:active, active:pass, taken:pass]);
+					continue;
+				}
+				if (name == "else" || name == "elsif") {
+					var branch = branches[branches.count-1];
+					branch.active = branch.parent && !branch.taken && (name == "else" || Scripts.eval(elm.exp));
+					if (branch.active) branch.taken = true;
+					continue;
+				}
+				if (name == "endif" || name == "endignore") { branches.pop(); continue; }
+				if (!active) continue;
+				if (elm.cond !== void && !Scripts.eval(elm.cond)) continue;
+				if (name == "macro") {
+					var body = [];
+					while (cursor < tokens.count) {
+						var next = tokens[cursor++];
+						if (next.text == "[endmacro]" || next.text == "@endmacro") break;
+						body.add(next);
+					}
+					macros[elm.name.toLowerCase()] = body;
+					continue;
+				}
+				expand(elm);
+				if (macros[name] !== void) {
+					expansions.add(%[tokens:tokens, cursor:cursor, params:macroParams]);
+					tokens = macros[name];
+					cursor = 0;
+					macroParams = elm;
+					continue;
+				}
+				if (name == "call" || name == "jump") {
+					if (name == "call" ? !onCall(elm) : !onJump(elm)) continue;
+					if (name == "call") callLabel("");
+					if (elm.storage != "") loadScenario(elm.storage);
+					goToLabel(elm.target);
+					continue;
+				}
+				if (name == "return") {
+					if (!onReturn(elm)) continue;
+					if (!calls.count) throw new Exception(curStorage + " return 缺少 call");
+					resume(calls.pop());
+					if (elm.storage != "") loadScenario(elm.storage);
+					goToLabel(elm.target);
+					onAfterReturn();
+					continue;
+				}
+				return elm;
+			}
+		}
+		function onScenarioLoad() { return true; }
+		function onScenarioLoaded() {}
+		function onLabel() {}
+		function onJump() { return true; }
+		function onCall() { return true; }
+		function onReturn() { return true; }
+		function onAfterReturn() {}
+	}
+}

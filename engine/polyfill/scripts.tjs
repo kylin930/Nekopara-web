@@ -1,0 +1,52 @@
+// KAG EX 在创建场景对象时使用的 Scripts 扩展。
+if (typeof Scripts.getObjectKeys == "undefined") {
+	Scripts.getObjectKeys = function(obj) {
+		var entries = [], keys = [];
+		if (obj instanceof "Array") {
+			for (var i = 0; i < obj.count; i++) keys.add(i);
+		} else {
+			entries.assign(obj);
+			for (var i = 0; i < entries.count; i += 2) keys.add(entries[i]);
+		}
+		return keys;
+	};
+}
+if (typeof Scripts.getObjectCount == "undefined") {
+	Scripts.getObjectCount = function(obj) { return Scripts.getObjectKeys(obj).count; };
+}
+if (typeof Scripts.foreach == "undefined") {
+	Scripts.foreach = function(obj, callback, args*) {
+		var keys = Scripts.getObjectKeys(obj);
+		for (var i = 0; i < keys.count; i++) {
+			var key = keys[i];
+			var result = callback(key, obj[key], args*);
+			if (result !== void) return result;
+		}
+	};
+}
+if (typeof Scripts.clone == "undefined") {
+	Scripts.clone = function(obj) {
+		if (!(obj instanceof "Dictionary") && !(obj instanceof "Array")) return obj;
+		var copy = obj instanceof "Array" ? [] : %[];
+		if (obj instanceof "Array") copy.assignStruct(obj);
+		else (Dictionary.assignStruct incontextof copy)(obj);
+		return copy;
+	};
+}
+if (typeof Scripts.equalStruct == "undefined") {
+	Scripts.equalStruct = function(a, b) {
+		if (a === b) return true;
+		if (!(a instanceof "Dictionary" && b instanceof "Dictionary") &&
+			!(a instanceof "Array" && b instanceof "Array")) return false;
+		var keys = Scripts.getObjectKeys(a), other = Scripts.getObjectKeys(b);
+		if (keys.count != other.count) return false;
+		for (var i = 0; i < keys.count; i++) {
+			var key = keys[i];
+			if (other.find(key) < 0 || !Scripts.equalStruct(a[key], b[key])) return false;
+		}
+		return true;
+	};
+}
+
+// 原版用 saveStruct.dll 的 save2 按行保存用户配置。
+if (typeof Array.save2 == "undefined") Array.save2 = Array.save;

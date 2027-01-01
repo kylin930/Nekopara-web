@@ -89,6 +89,7 @@ export function createAssetLoader({
 
   async function loadIndex() {
     const res = await fetchImpl(base + 'index.json', { cache: 'no-cache' });
+    if (res.status === 404) throw new Error('缺少 assets/index.json，请先运行 npm run build:assets（HTTP 404）');
     if (!res.ok) throw new Error('无法载入资源索引 HTTP ' + res.status);
     const data = await res.json();
     if (data.schema !== 1 || data.format !== 'nekopara-web-assets' ||

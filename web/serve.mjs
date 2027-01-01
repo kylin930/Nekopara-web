@@ -5,9 +5,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import url from 'node:url';
 
-const port = Number(process.argv[2]) || 8765;
+const port = Number(process.argv[2] ?? 8765);
 const root = path.resolve(process.argv[3] || '.');
 const realRoot = fs.realpathSync(root);
+
+// WebAssembly 的导出表与对应的 JS 绑定。一次启动只选用一套引擎。
+const hasPair = dir => ['js', 'wasm'].every(ext =>
+  fs.existsSync(path.join(realRoot, dir, 'krkrsdl2.' + ext)));
+const useUpstream = hasPair('engine/upstream') && (process.argv.includes('--upstream') || !hasPair('engine'));
+if (process.argv.includes('--upstream') && !useUpstream) {
+  throw new Error('请先运行 npm run setup:engine 安装上游引擎');
+}
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -24,7 +32,7 @@ const MIME = {
   '.ks': 'text/plain; charset=utf-8',
 };
 
-http.createServer((req, res) => {
+const server = http.createServer((req, res) => {
   let requestPath;
   try {
     requestPath = decodeURIComponent(url.parse(req.url).pathname || '/');
@@ -37,6 +45,10 @@ http.createServer((req, res) => {
     return;
   }
   if (requestPath === '/') requestPath = '/index.html';
+
+  if (useUpstream && /^\/engine\/krkrsdl2\.(js|wasm)$/.test(requestPath)) {
+    requestPath = requestPath.replace('/engine/', '/engine/upstream/');
+  }
 
   // Resolve URL paths relative to the configured root. String startsWith()
   // is unsafe because "/site-evil/file" also starts with "/site".
@@ -114,5 +126,6 @@ http.createServer((req, res) => {
     }
   });
 }).listen(port, '127.0.0.1', () => {
-  console.log(`serving ${root} at http://127.0.0.1:${port}`);
+  if (useUpstream) console.log('使用上游引擎 web/engine/upstream/');
+  console.log(`serving ${root} at http://127.0.0.1:${server.address().port}`);
 });

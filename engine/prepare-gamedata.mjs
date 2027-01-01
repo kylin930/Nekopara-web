@@ -43,7 +43,7 @@ walk(path.join(extractDir, 'data'));
 // polyfill 直接内联进 startup.tjs：此时 auto path 尚未注册，
 // 按相对路径 execStorage 找不到文件。
 const polySrcDir = path.join(scriptDir, 'polyfill');
-const polyFiles = ['win32-constants.tjs', 'win32dialog.tjs', 'kagparser.tjs', 'menuitem.tjs', 'system-addfont.tjs'];
+const polyFiles = ['win32-constants.tjs', 'win32dialog.tjs', 'scripts.tjs', 'kagparser.tjs', 'menuitem.tjs', 'system-addfont.tjs'];
 const polyText = polyFiles.map(f => {
   const t = fs.readFileSync(path.join(polySrcDir, f), 'utf8').replace(/^\uFEFF/, '');
   return '// ---- polyfill/' + f + ' ----\n' + t;
@@ -57,10 +57,15 @@ const initPath = path.join(outDir, 'system', 'Initialize.tjs');
 if (!fs.existsSync(initPath)) {
   throw new Error(`找不到 ${initPath}，请确认 extractDir 指向已解包的 data 目录`);
 }
-const initRaw = fs.readFileSync(initPath);
-const initText = (initRaw[0] === 0xFF && initRaw[1] === 0xFE)
-  ? new TextDecoder('utf-16le').decode(initRaw.subarray(2))
-  : new TextDecoder('utf-8').decode(initRaw);
+function readScript(file) {
+  const raw = fs.readFileSync(file);
+  const encoding = raw[0] === 0xFF && raw[1] === 0xFE ? 'utf-16le' : 'utf-8';
+  return new TextDecoder(encoding).decode(raw);
+}
+
+// 已处理过的脚本可以重复生成，避免重复注入类定义。
+const initText = readScript(initPath).replace(
+  /^\/\/ ---- Web 移植 polyfill ----[\s\S]*?\/\/ ---- end polyfill ----\r?\n/, '');
 const initBody = [
   '// ---- Web 移植 polyfill ----',
   polyText,
@@ -70,6 +75,23 @@ const initBody = [
 ].join('\n');
 fs.writeFileSync(initPath,
   Buffer.concat([Buffer.from([0xFF, 0xFE]), Buffer.from(initBody, 'utf16le')]));
+
+// Web 引擎缺少部分 Win32 插件。保留原生实现，并复用游戏自带的 UTF-16 CSV 解析器。
+function patchScript(name, transform) {
+  const file = path.join(outDir, name);
+  if (!fs.existsSync(file)) return;
+  const source = readScript(file);
+  const result = transform(source);
+  if (result !== source) fs.writeFileSync(file, '\uFEFF' + result, 'utf16le');
+}
+
+patchScript('system/world.tjs', s => s.replace('typeof GdiPlus', 'typeof global.GdiPlus'));
+patchScript('main/custom.tjs', s => s
+  .replace(/^(\s*)kag\.registerExEvent\(\);/m, '$1if (typeof kag.registerExEvent == "Object") kag.registerExEvent();')
+  .replace(/KAGLoadScript\("nw_extra\.tjs"\);(?!\s*if \(typeof global\.CSVParser)/,
+    '$&\r\nif (typeof global.CSVParser == "undefined") global.CSVParser = RegExpCSVParser;')
+  .replace('id = conv(System.getCurrentUILangName());',
+    'id = conv(System.getCurrentUILangName()) if (typeof System.getCurrentUILangName == "Object");'));
 
 const startup = [
   'Scripts.execStorage("system/Initialize.tjs");',

@@ -57,3 +57,7 @@ dist/
 /engine/test-err.txt
 /engine/smoke/err.txt
 /engine/smoke/out.txt
+
+# Local engine download and isolated browser test builds
+/web/engine/upstream/
+/.title-test-*/

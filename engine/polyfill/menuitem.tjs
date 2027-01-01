@@ -1,49 +1,46 @@
-// polyfill/menuitem.tjs
-//
-// Web 移植用：menu.dll 的 MenuItem 类的等价实现。
-// 原版 menu.dll 提供 MenuItem（菜单项）与 Window.menu（弹出菜单）。
-// 浏览器的原生菜单由外壳层负责，这里提供一个行为等价的最小实现，
-// 足以让 k2compat 与系统菜单脚本正常运行。
-//
-// 注意：k2compat 的 onBeforeWindowExLink() 会先创建一个空的 MenuItem，
-// 因此这里只在类尚不存在时才定义。
+// KAGMenuItem 继承 MenuItem，窗口初始化时就会创建快捷键和菜单树。
+// 浏览器没有 Win32 菜单，仍需保留每个窗口独立的菜单状态。
+if (typeof global.MenuItem == "undefined") {
+	class MenuItem {
+		var window, caption, parent, children;
+		var enabled = true, visible = true, checked = false, radio = false;
+		var group = 0, shortcut = "", index = -1;
 
-if (typeof global.MenuItem == "undefined")
-{
-	global.MenuItem = function() {
-		this.caption = "";
-		this.checked = false;
-		this.enabled = true;
-		this.group = 0;
-		this.radio = false;
-		this.shortcut = "";
-		this.visible = true;
-		this.parent = void;
-		this.children = [];
-		this.window = void;
-		this.index = -1;
-	};
+		function MenuItem(win, text = "") {
+			window = win;
+			caption = text;
+			children = [];
+		}
+		function add(item) {
+			insert(item, children.count);
+		}
+		function insert(item, pos) {
+			if (item.parent) item.parent.remove(item);
+			if (pos > children.count) pos = children.count;
+			children.insert(pos, item);
+			item.parent = this;
+			for (var i = pos; i < children.count; i++) children[i].index = i;
+		}
+		function remove(item) {
+			var pos = children.find(item);
+			if (pos < 0) return;
+			children.erase(pos);
+			item.parent = void;
+			item.index = -1;
+			for (var i = pos; i < children.count; i++) children[i].index = i;
+		}
+		function finalize() {
+			if (parent) parent.remove(this);
+		}
+	}
 }
 
-if (typeof global.Window != "undefined" && typeof global.Window.menu != "Object")
-{
-	// Window.menu：弹出菜单。Web 端把菜单项交给外壳层处理。
-	global.Window.menu = function(items, /*opt*/ result, /*opt*/ onMenuSelect) {
-		if (typeof items == "Array" && items.count > 0)
-		{
-			// 逐项回调，模拟原生菜单的返回值。
-			for (var i = 0; i < items.count; i++)
-			{
-				var it = items[i];
-				if (it && it.enabled && typeof onMenuSelect == "Object")
-				{
-					if (typeof it.select == "Object")
-					{
-						it.select();
-					}
-				}
-			}
+if (typeof global.Window != "undefined" && typeof global.Window.menu == "undefined") {
+	property webWindowMenu {
+		getter() {
+			if (typeof this._webMenu == "undefined") this._webMenu = new MenuItem(this);
+			return this._webMenu;
 		}
-		return result !== void ? result : -1;
-	};
+	}
+	&global.Window.menu = &global.webWindowMenu incontextof null;
 }

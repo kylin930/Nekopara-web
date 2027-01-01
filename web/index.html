@@ -135,6 +135,10 @@ import { createAssetLoader, mountLazyAssets, installFirstFrameDetector } from '.
     try {
       bootMsg.textContent = '正在载入资源索引…';
       await loader.loadIndex();
+      // 只拦截纯脚本包，其他目录或格式的素材仍交给引擎搜索。
+      if (!loader.index.files.some(f => /\.(png|jpe?g|bmp|tlg[56]?|webp|psb|xp3)$/i.test(f.path))) {
+        throw new Error('资源包中没有图片，缺少 brandlogo、title_bg 和菜单素材。请补齐本地全年龄版资源后重新打包。');
+      }
 
       bootMsg.textContent = '正在载入启动脚本…';
       await loader.preloadBootFiles(({ done, total }) => {
@@ -162,7 +166,8 @@ import { createAssetLoader, mountLazyAssets, installFirstFrameDetector } from '.
         // -debugwin=no 关闭调试控制台：原版的调试控制台是一个 modeless
         // 对话框（依赖 Win32 插件），在浏览器里无法显示，而且在异常处理器
         // 中访问它会引发二次崩溃。
-        arguments: ['/libsdl/krkrsdl2/', '-debugwin=no', '-gclim=32'],
+        // 单线程 Web 版使用事件循环驱动转场。限帧线程不会唤醒 Logo 的 eltrans_ev。
+        arguments: ['/libsdl/krkrsdl2/', '-contfreq=0', '-debugwin=no', '-gclim=32', '-noappendscn=yes'],
         canvas,
         locateFile: (p) => p.endsWith('.wasm')
           ? new URL('./engine/krkrsdl2.wasm', location.href).href
@@ -177,7 +182,9 @@ import { createAssetLoader, mountLazyAssets, installFirstFrameDetector } from '.
           log('ABORT: ' + m);
           // 引擎异步 abort 时不会走到 try/catch，主动清理首帧检测器的 WebGL 钩子与定时器
           if (frameDetector) frameDetector.dispose();
-          showError('引擎中断: ' + m);
+          showError(String(m).includes('fetching of the wasm failed')
+            ? '无法加载 engine/krkrsdl2.wasm。请运行 npm run setup:engine 并重启本地服务。'
+            : '引擎中断: ' + m);
         },
       };
       window.Module = mod;
@@ -221,7 +228,7 @@ import { createAssetLoader, mountLazyAssets, installFirstFrameDetector } from '.
       } catch (e) { log('FS 检查异常: ' + (e && e.message)); }
     } catch (e) {
       if (frameDetector) frameDetector.dispose();
-      showError((e && e.stack) || (e && e.message) || JSON.stringify(e));
+      if (!bootFailed) showError(e?.message || String(e));
       log('BOOT ' + ((e && e.stack) || e));
     }
   }
